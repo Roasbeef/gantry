@@ -1,7 +1,8 @@
-%% Tar metadata and archive writing through erl_tar for the Gleam worker.
+%% Tar metadata and archive writing through erl_tar for the Gleam worker,
+%% and in-memory extraction for the controller's suite planner.
 -module(gantry_worker_ffi).
 -export([entries/1, archive_open/1, archive_add/3, archive_add_tree/3,
-         archive_close/1, remove_directory/1]).
+         archive_close/1, remove_directory/1, regular_files/1]).
 
 entries(Path) ->
     try erl_tar:table(unicode:characters_to_list(Path), [verbose]) of
@@ -19,6 +20,24 @@ members([{Path, Type, _, _, _, _, _} | Rest], Acc)
         _ -> {error, <<"invalid path in source archive">>}
     end;
 members(_, _) -> {error, <<"unsupported entry in source archive">>}.
+
+%% Read every regular file of an archive into memory. erl_tar resolves the
+%% pax headers Git writes for long names, which a hand-written reader would
+%% have to reimplement.
+regular_files(Path) ->
+    try erl_tar:extract(unicode:characters_to_list(Path), [memory]) of
+        {ok, Files} -> named(Files, []);
+        {error, _} -> {error, <<"invalid Git planning archive">>}
+    catch
+        error:_ -> {error, <<"invalid Git planning archive">>}
+    end.
+
+named([], Acc) -> {ok, lists:reverse(Acc)};
+named([{Path, Bytes} | Rest], Acc) ->
+    case unicode:characters_to_binary(Path) of
+        Name when is_binary(Name) -> named(Rest, [{Name, Bytes} | Acc]);
+        _ -> {error, <<"invalid path in planning archive">>}
+    end.
 
 archive_open(Path) ->
     case erl_tar:open(unicode:characters_to_list(Path), [write]) of

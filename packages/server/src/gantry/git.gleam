@@ -8,7 +8,8 @@
 //// `session` takes the repository's lock, creates the mirror on first use
 //// with `open`, and runs the caller's work against it. `fetch` resolves a
 //// ref or object to a commit, `command` and `ancestor` read it, and
-//// `preserve` publishes a candidate bundle. The lock is a node-local OTP
+//// `preserve` publishes a candidate bundle. `files` lists a revision's
+//// files and `read_files` reads the few a suite planner needs. The lock is a node-local OTP
 //// global lock keyed by repository name. It serializes the shared state
 //// that concurrent Git processes would corrupt: `FETCH_HEAD`, the
 //// `refs/heads/candidate` name, the attributes file and the archive scratch
@@ -30,7 +31,9 @@ import gantry/fault.{type Fault}
 import gantry/internal/ffi_host
 import gantry/internal/ffi_lock
 import gantry/internal/ffi_worker
+import gantry_core/chunks
 import gleam/bit_array
+import gleam/bool
 import gleam/int
 import gleam/list
 import gleam/result
@@ -508,4 +511,130 @@ pub fn shallow_metadata(s: Session, commit: String) -> Result(BitArray, Fault) {
   let _ = simplifile.delete(work)
   let _ = simplifile.delete(tar)
   built
+}
+
+/// The most bytes a revision's file listing may take. Git writes about 60
+/// bytes per file, so the bound admits about a million files.
+pub const listing_limit = 67_108_864
+
+/// Every file a revision tracks, as repository-relative paths. Submodule
+/// entries are left out, since `git archive` stages nothing for them.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // git.files(s, commit)
+/// // -> Ok(["go.mod", "pkg/a/a.go"])
+/// ```
+pub fn files(s: Session, revision: String) -> Result(List(String), Fault) {
+  use bytes <- result.try(output(
+    s,
+    ["ls-tree", "-r", "-z", "--full-tree", revision <> "^{tree}"],
+    listing_limit,
+  ))
+  use text <- result.try(
+    bit_array.to_string(bytes)
+    |> result.replace_error(fault.Invalid(
+      "revision has a path that is not UTF-8",
+    )),
+  )
+
+  // Each record is `<mode> <type> <oid>\t<path>`, and only blobs are files.
+  string.split(text, "\u{0000}")
+  |> list.filter_map(fn(record) {
+    use #(meta, path) <- result.try(string.split_once(record, "\t"))
+
+    // Only a blob record is a file.
+    case string.split(meta, " ") {
+      [_, "blob", _] -> Ok(path)
+      _ -> Error(Nil)
+    }
+  })
+  |> Ok
+}
+
+/// Read the text of the named files at a revision with one `git archive`.
+/// A file that is not UTF-8 is left out, which a planner treats as a file
+/// it cannot read.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // git.read_files(s, commit, ["go.mod"])
+/// // -> Ok([#("go.mod", "module m\n")])
+/// ```
+pub fn read_files(
+  s: Session,
+  revision: String,
+  paths: List(String),
+) -> Result(List(#(String, String)), Fault) {
+  use <- bool.guard(paths == [], Ok([]))
+  let path = scratch(s, "plan.tar")
+
+  // Literal pathspecs keep a file name such as `a*b` from matching others.
+  let read = {
+    use _ <- result.try(command(
+      s,
+      list.append(
+        [
+          "--literal-pathspecs",
+          "archive",
+          "--format=tar",
+          "--output",
+          path,
+          revision <> "^{tree}",
+          "--",
+        ],
+        paths,
+      ),
+    ))
+    use info <- result.try(
+      simplifile.file_info(path)
+      |> result.replace_error(fault.Unavailable("cannot inspect Git archive")),
+    )
+    use <- bool.guard(
+      info.size > chunks.input_limit,
+      Error(fault.Invalid("planning archive exceeds the input limit")),
+    )
+    ffi_worker.regular_files(path) |> result.map_error(fault.Unavailable)
+  }
+  let _ = simplifile.delete_file(path)
+  use members <- result.map(read)
+  list.filter_map(members, fn(member) {
+    let #(name, bytes) = member
+    bit_array.to_string(bytes) |> result.map(fn(text) { #(name, text) })
+  })
+}
+
+/// Run Git and keep its standard output as bytes, up to `limit`. Output
+/// past the limit is a refusal, since a clipped listing would plan from a
+/// partial tree.
+fn output(
+  s: Session,
+  args: List(String),
+  limit: Int,
+) -> Result(BitArray, Fault) {
+  use reply <- result.try(
+    ffi_host.capture(
+      "git",
+      list.append(["-C", s.dir], args),
+      ffi_host.Inherit(s.env),
+      ffi_host.Stdout,
+      limit + 1,
+      120_000,
+    )
+    |> result.map_error(fault.Unavailable),
+  )
+
+  // Only a complete capture of a zero exit is the whole answer.
+  case reply.exit, reply.capture {
+    ffi_host.Exited(0), ffi_host.Complete -> Ok(reply.bytes)
+    ffi_host.Exited(0), ffi_host.Clipped ->
+      Error(fault.Invalid("Git output exceeds the planning limit"))
+    ffi_host.Exited(_), _ -> Error(fault.Unavailable("Git operation failed"))
+    ffi_host.TimedOut, _ -> {
+      clear_locks(s.dir)
+      Error(fault.Unavailable("Git did not return after its wall deadline"))
+    }
+  }
 }

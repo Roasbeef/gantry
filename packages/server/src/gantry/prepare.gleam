@@ -9,11 +9,15 @@ import gantry_core/chunks
 import gantry_core/graph
 import gantry_core/queue
 import gantry_core/request
+import gantry_core/suite
+import gantry_core/tree
+import gleam/dict
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import logging
 import simplifile
 
 /// Stage a pinned revision, including proposed changes to its manifest.
@@ -309,9 +313,8 @@ fn tasks(
         read
         |> result.replace_error(fault.Internal("cannot read build manifest")),
       )
-      graph.compile(manifest, target)
-      |> result.map(fn(actions) { #(actions, "declared") })
-      |> result.map_error(fault.Invalid)
+      use actions <- result.map(select(s, revision, manifest, target))
+      #(actions, "declared")
     }
   })
 
@@ -378,6 +381,67 @@ fn tasks(
       repo.sandbox,
     ))
   })
+}
+
+/// Select a declared target's actions, expanding the suites it reaches
+/// against the revision's tree. The manifest comes from the trusted base and
+/// the tree from the revision under test, as for every other input. A target
+/// that reaches no suite reads no tree.
+fn select(
+  s: git.Session,
+  revision: String,
+  manifest: String,
+  target: String,
+) -> Result(List(graph.Action), Fault) {
+  use parsed <- result.try(
+    graph.parse(manifest) |> result.map_error(fault.Invalid),
+  )
+  use suites <- result.try(
+    graph.target_suites(parsed, target) |> result.map_error(fault.Invalid),
+  )
+
+  // A target that reaches no suite needs no tree.
+  use expansions <- result.try(case suites {
+    [] -> Ok(dict.new())
+    _ -> expand(s, revision, suites)
+  })
+
+  graph.select(parsed, target, expansions) |> result.map_error(fault.Invalid)
+}
+
+/// Plan each suite against the revision's files. Only the files a suite's
+/// planner reads are fetched from the mirror.
+fn expand(
+  s: git.Session,
+  revision: String,
+  suites: List(graph.Suite),
+) -> Result(dict.Dict(String, List(graph.Action)), Fault) {
+  use paths <- result.try(git.files(s, revision))
+  use read <- result.try(git.read_files(
+    s,
+    revision,
+    list.filter(paths, suite.wants(suites, _)),
+  ))
+  let view = tree.new(paths, dict.from_list(read))
+  list.try_map(suites, fn(entry) {
+    use expansion <- result.map(
+      suite.expand(entry, view) |> result.map_error(fault.Invalid),
+    )
+
+    // A widened suite still runs every test, and the log says why it could
+    // not be split.
+    case expansion.widened {
+      Ok(reason) ->
+        logging.log(
+          logging.Notice,
+          "suite " <> entry.name <> " runs as one action: " <> reason,
+        )
+      Error(Nil) -> Nil
+    }
+
+    #(entry.name, expansion.actions)
+  })
+  |> result.map(dict.from_list)
 }
 
 /// The tar bytes of an action's declared inputs at a revision.
