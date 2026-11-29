@@ -58,8 +58,13 @@ a test checks the round trip for words such as `no`, `on`, and `1.10`.
   step needs the Gleam toolchain and `gantry_pipeline` in its action image.
 - `gantry.json` keeps working, and a repository may write `gantry.yaml` by
   hand too. Either way the controller decodes the same schema.
-- The YAML parser is `yay` over Erlang's `yamerl`, in the server only. The
-  portable core is unchanged, and the dashboard bundle does not grow.
+- The YAML parser is Erlang's `yamerl`, called through a small bridge
+  (`gantry/internal/ffi_yaml`) in the server only. The `yay` wrapper was
+  tried first, and its application file lists `yamerl` twice, which
+  `rebar3 release` refuses. Anchors and aliases are refused, since a
+  generated file never has one and `yamerl` can resolve an alias to the
+  wrong node. The portable core is unchanged, and the dashboard bundle does
+  not grow.
 
 ## Alternatives considered
 

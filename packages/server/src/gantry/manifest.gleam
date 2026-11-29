@@ -17,13 +17,13 @@
 
 import gantry/fault.{type Fault}
 import gantry/git
+import gantry/internal/ffi_yaml
 import gleam/bit_array
 import gleam/int
 import gleam/json
 import gleam/list
 import gleam/result
 import gleam/string
-import yay
 
 /// The most bytes a build file may take.
 pub const limit = 1_048_576
@@ -89,16 +89,14 @@ pub fn read(run: git.Runner, revision: String) -> Result(String, Fault) {
 /// ```
 pub fn to_json(text: String) -> Result(String, String) {
   use documents <- result.try(
-    yay.parse_string(text)
-    |> result.map_error(fn(error) {
-      "gantry.yaml does not parse: " <> string.inspect(error)
-    }),
+    ffi_yaml.parse(text)
+    |> result.map_error(fn(reason) { "gantry.yaml does not parse: " <> reason }),
   )
 
   // A build file is one document, and an empty file describes nothing.
   case documents {
     [document] ->
-      node(yay.document_root(document), "")
+      node(document, "")
       |> result.map(json.to_string)
     [] -> Error("gantry.yaml is empty")
     _ -> Error("gantry.yaml holds more than one document")
@@ -106,7 +104,7 @@ pub fn to_json(text: String) -> Result(String, String) {
 }
 
 /// Convert one node, naming its place for an error.
-fn node(value: yay.Node, at: String) -> Result(json.Json, String) {
+fn node(value: ffi_yaml.Node, at: String) -> Result(json.Json, String) {
   // The top level has no path to name.
   let here = case at {
     "" -> "the top level"
@@ -116,30 +114,33 @@ fn node(value: yay.Node, at: String) -> Result(json.Json, String) {
   // Each YAML kind maps to the JSON kind the schema uses, and a float has
   // no place in the schema.
   case value {
-    yay.NodeNil -> Ok(json.null())
-    yay.NodeStr(text) -> Ok(json.string(text))
-    yay.NodeBool(flag) -> Ok(json.bool(flag))
-    yay.NodeInt(number) -> Ok(json.int(number))
-    yay.NodeFloat(_) ->
+    ffi_yaml.Null -> Ok(json.null())
+    ffi_yaml.Text(text) -> Ok(json.string(text))
+    ffi_yaml.Flag(flag) -> Ok(json.bool(flag))
+    ffi_yaml.Whole(number) -> Ok(json.int(number))
+    ffi_yaml.Fraction ->
       Error("gantry.yaml has a number with a fraction at " <> here)
-    yay.NodeSeq(items) ->
+    ffi_yaml.Other ->
+      Error("gantry.yaml has a value the build schema cannot hold at " <> here)
+    ffi_yaml.Sequence(items) ->
       list.index_map(items, fn(item, index) {
         node(item, at <> "[" <> int.to_string(index) <> "]")
       })
       |> result.all
       |> result.map(json.preprocessed_array)
-    yay.NodeMap(pairs) -> {
+    ffi_yaml.Mapping(pairs) -> {
       use fields <- result.try(
         list.try_map(pairs, fn(pair) {
           case pair.0 {
-            yay.NodeStr(key) ->
+            ffi_yaml.Text(key) ->
               node(pair.1, at <> "/" <> key) |> result.map(fn(v) { #(key, v) })
-            yay.NodeNil
-            | yay.NodeBool(_)
-            | yay.NodeInt(_)
-            | yay.NodeFloat(_)
-            | yay.NodeSeq(_)
-            | yay.NodeMap(_) ->
+            ffi_yaml.Null
+            | ffi_yaml.Flag(_)
+            | ffi_yaml.Whole(_)
+            | ffi_yaml.Fraction
+            | ffi_yaml.Sequence(_)
+            | ffi_yaml.Mapping(_)
+            | ffi_yaml.Other ->
               Error("gantry.yaml has a key that is not a string at " <> here)
           }
         }),

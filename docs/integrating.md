@@ -288,6 +288,8 @@ checks names and paths with the controller's own rules and reports every
 problem. The `pipeline-fresh` step fails the target when the committed file
 is stale; its image needs Gleam and the pipeline's dependencies. The
 generated file quotes any value YAML could read as anything but a string.
+A hand-written `gantry.yaml` is accepted too, without anchors or aliases,
+repeated keys, fractions, or a second document.
 
 ## Submit an ordered group
 
