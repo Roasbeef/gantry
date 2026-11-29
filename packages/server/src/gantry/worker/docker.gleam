@@ -487,8 +487,12 @@ pub fn cleanup(
   limits: Limits,
   name: String,
 ) -> Result(Nil, Fault) {
-  use _ <- result.try(remove_container(name))
-  use _ <- result.try(remove_container(name <> "-collector"))
+  // One call removes both containers. Either may be absent: an action
+  // without outputs never has a collector.
+  use _ <- result.try(control(
+    ["rm", "-fv", name, name <> "-collector"],
+    "no such container",
+  ))
 
   // The attempt cgroup goes once no container can hold a process in it.
   use Nil <- result.try(case limits.userns_cgroup {
@@ -908,68 +912,88 @@ fn run(
   start: fn() -> Result(Nil, String),
   spool: fn(BitArray) -> Result(String, String),
 ) -> Result(queue.Completion, Fault) {
-  use _ <- result.try(control(
-    [
-      "volume",
-      "create",
-      "--driver",
-      "local",
-      "--opt",
-      "type=tmpfs",
-      "--opt",
-      "device=tmpfs",
-      "--opt",
-      // The action runs as 65534, and Git refuses a worktree another user owns.
-      "o=size="
-        <> limits.workspace
-        <> "m,nr_inodes=1048576,mode=1777,uid=65534,gid=65534",
-      name,
-    ],
-    "",
-  ))
+  // An action that declares outputs needs them read after it exits, so its
+  // workspace is a volume a read-only collector also mounts. An action with
+  // none, such as a test unit, gets a private tmpfs instead, which saves the
+  // volume, the collector, and their removal: four Docker calls per action.
+  let workspace =
+    "size="
+    <> limits.workspace
+    <> "m,nr_inodes=1048576,mode=1777,uid=65534,gid=65534"
   let mount = "type=volume,src=" <> name <> ",dst=/work,volume-nocopy"
-  use _ <- result.try(control(
-    list.append(["run", "-d", ..list.append(restrictions, collector_limits)], [
-      "--name",
-      name <> "-collector",
-      "--mount",
-      mount <> ",readonly",
-      "--memory=128m",
-      "--cpus=0.25",
-      "--entrypoint",
-      "/bin/sleep",
-      collector,
-      "7200",
-    ]),
-    "",
-  ))
+
+  // Only an action with outputs needs the volume and the collector.
+  use workspace_flags <- result.try(case task.action.outputs {
+    [] -> Ok(["--tmpfs", "/work:rw,exec,nosuid,nodev," <> workspace])
+    [_, ..] -> {
+      use _ <- result.try(control(
+        [
+          "volume",
+          "create",
+          "--driver",
+          "local",
+          "--opt",
+          "type=tmpfs",
+          "--opt",
+          "device=tmpfs",
+          "--opt",
+          // The action runs as 65534, and Git refuses a worktree another user
+          // owns.
+          "o=" <> workspace,
+          name,
+        ],
+        "",
+      ))
+      use _ <- result.map(control(
+        list.append(
+          ["run", "-d", ..list.append(restrictions, collector_limits)],
+          [
+            "--name",
+            name <> "-collector",
+            "--mount",
+            mount <> ",readonly",
+            "--memory=128m",
+            "--cpus=0.25",
+            "--entrypoint",
+            "/bin/sleep",
+            collector,
+            "7200",
+          ],
+        ),
+        "",
+      ))
+      ["--mount", mount]
+    }
+  })
+
   use identity <- result.try(control(
     list.append(["create", ..flags], [
       "--name",
       name,
-      "--mount",
-      mount,
-      "--workdir",
-      "/work",
-      ..list.append(
-        list.flat_map(archives(task), fn(file) {
-          ["--mount", bind(directory, file)]
-        }),
-        [
-          "--entrypoint",
-          "/bin/sh",
-          task.image,
-          "-c",
-          // Unpack each staged archive in order: source, metadata, dependencies.
-          "set -eu; "
-            <> string.concat(
-            list.map(archives(task), fn(file) { "tar xf /" <> file <> "; " }),
-          )
-            <> "exec \"$@\"",
-          "gantry",
-          ..task.action.argv
-        ],
-      )
+      ..list.append(workspace_flags, [
+        "--workdir",
+        "/work",
+        ..list.append(
+          list.flat_map(archives(task), fn(file) {
+            ["--mount", bind(directory, file)]
+          }),
+          [
+            "--entrypoint",
+            "/bin/sh",
+            task.image,
+            "-c",
+            // Unpack each staged archive in order: source, metadata,
+            // dependencies.
+            "set -eu; "
+              <> string.concat(
+              list.map(archives(task), fn(file) { "tar xf /" <> file <> "; " }),
+            )
+              <> "exec \"$@\"",
+            "gantry",
+            ..task.action.argv
+          ],
+        )
+      ])
     ]),
     "",
   ))
@@ -1020,7 +1044,9 @@ fn run(
             int.parse(number)
             |> result.replace_error(Unavailable("invalid Docker exit code")),
           )
-          let _ = remove_container(name)
+
+          // The slot's cleanup removes the container once the result is
+          // journaled, so this attempt spends no call on it here.
           complete(
             name,
             task.action.outputs,
