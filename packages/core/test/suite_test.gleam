@@ -143,14 +143,21 @@ fn gleam_repo() -> tree.Tree {
       "name = \"core\"\n\n[dependencies]\ngleam_stdlib = \">= 1.0.0\"\n",
     ),
     #("core/src/core/a.gleam", "import gleam/list\n"),
-    #("core/src/core/b.gleam", "import core/a\n"),
+    #(
+      "core/src/core/b.gleam",
+      "import core/a\n@external(erlang, \"core_ffi\", \"f\")\nfn f() -> Int\n",
+    ),
     #("core/src/core_ffi.erl", "-module(core_ffi)."),
     #(
       "app/gleam.toml",
       "name = \"app\"\n\n[dependencies]\ncore = { path = \"../core\" }\n\n[dev-dependencies]\ngleeunit = \">= 1.0.0\"\n",
     ),
     #("app/manifest.toml", ""),
-    #("app/src/app.gleam", "import core/b\n"),
+    #(
+      "app/src/app.gleam",
+      "import core/b\npub fn static() { priv_directory() }\n",
+    ),
+    #("app/src/app/look.css", "body {}\n"),
     #("app/src/app/view.gleam", "pub fn view() { 1 }\n"),
     #(
       "app/test/app_test.gleam",
@@ -186,7 +193,6 @@ pub fn gleam_unit_stages_its_import_closure_test() {
     == [
       "app/gleam.toml",
       "app/manifest.toml",
-      "app/priv/static.txt",
       "app/src/app/view.gleam",
       "app/test/app/view_test.gleam",
       "app/test/app_test.gleam",

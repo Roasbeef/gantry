@@ -16,7 +16,9 @@
 //// which follows imports with `reach` and joins sorted lists with `merge`.
 //// `index` reads every source once beforehand: `imports` and
 //// `defines_test` both find their lines with `lines_after`, which reads a
-//// name after `skip_spaces`.
+//// name after `skip_spaces`, and records each module's `externals` and
+//// whether it `mentions` the private directory, so `support` and `needed`
+//// stage only the foreign files and private assets a unit's modules use.
 ////
 //// ## Rules
 ////
@@ -56,7 +58,43 @@ import gleam/string
 /// assert !gleam_suite.wants("src/app_ffi.erl")
 /// ```
 pub fn wants(path: String) -> Bool {
-  string.ends_with(path, ".gleam") || tree.base(path) == "gleam.toml"
+  string.ends_with(path, ".gleam")
+  || tree.base(path) == "gleam.toml"
+  || foreign_kind(path) != Error(Nil)
+}
+
+/// The two kinds of foreign source a Gleam package compiles.
+type Foreign {
+  ErlangSource
+  JavascriptSource
+}
+
+/// Whether a file mentions the package's `priv` directory.
+type Mentions {
+  MentionsPriv
+  Silent
+}
+
+/// The kind of foreign source a file is, by its extension.
+fn foreign_kind(path: String) -> Result(Foreign, Nil) {
+  let erlang = [".erl", ".hrl", ".ex", ".exs"]
+  let javascript = [".mjs", ".js", ".cjs", ".ts", ".mts"]
+  let has = fn(suffixes) { list.any(suffixes, string.ends_with(path, _)) }
+
+  // Any other file is no source the compiler reads.
+  case has(erlang), has(javascript) {
+    True, _ -> Ok(ErlangSource)
+    False, True -> Ok(JavascriptSource)
+    False, False -> Error(Nil)
+  }
+}
+
+/// What a file says about `priv`.
+fn mentions(text: String) -> Mentions {
+  case string.contains(text, "priv") {
+    True -> MentionsPriv
+    False -> Silent
+  }
 }
 
 /// A package directory, the subdirectories that hold its modules, and the
@@ -176,7 +214,7 @@ fn units(
   let extras =
     dict.values(all)
     |> list.map(fn(package) {
-      #(package.dir, #(support(tree, package), untouched(tree, package)))
+      #(package.dir, #(support(tree, index, package), untouched(tree, package)))
     })
 
   // Every module in path order, so a unit's files come out sorted by
@@ -204,11 +242,19 @@ fn units(
       set.from_list(list.map(files, fn(pair) { { pair.1 }.package }))
     let foreign =
       list.flat_map(extras, fn(extra) {
-        let #(dir, #(touched_files, untouched_files)) = extra
+        let #(dir, #(support, untouched_files)) = extra
+        let reached =
+          list.filter_map(files, fn(pair) {
+            case { pair.1 }.package == dir {
+              True -> dict.get(index.sources, { pair.1 }.path)
+              False -> Error(Nil)
+            }
+          })
 
-        // Only a touched package stages its foreign files.
+        // A touched package stages what its reached modules need, and an
+        // untouched one builds whole.
         case set.contains(touched, dir) {
-          True -> touched_files
+          True -> needed(support, reached)
           False -> untouched_files
         }
       })
@@ -289,16 +335,76 @@ fn unstageable(tree: Tree) -> Set(String) {
   |> set.from_list
 }
 
-/// The non-Gleam files a touched package compiles or reads: foreign source
-/// beside its modules, and its `priv` directory.
-fn support(tree: Tree, package: Package) -> List(String) {
-  let foreign =
+/// What a touched package may stage besides its modules: its foreign
+/// source by kind, whether any of each kind mentions `priv`, and the `priv`
+/// directory when there is one.
+type Support {
+  Support(
+    erlang: List(String),
+    javascript: List(String),
+    erlang_priv: Mentions,
+    javascript_priv: Mentions,
+    priv: List(String),
+  )
+}
+
+/// Sort a touched package's foreign files by kind. A file that is neither,
+/// such as a stylesheet beside the modules, is not compiled and is not
+/// staged; a test that reads one at run time fails without it.
+fn support(tree: Tree, index: Index, package: Package) -> Support {
+  let files =
     list.flat_map(package.sources, fn(sub) {
       tree.files_under(tree, tree.join(package.dir, sub))
     })
-    |> list.filter(fn(path) { !string.ends_with(path, ".gleam") })
+  let of = fn(kind) {
+    list.filter(files, fn(path) { foreign_kind(path) == Ok(kind) })
+  }
+  let erlang = of(ErlangSource)
+  let javascript = of(JavascriptSource)
+
+  // Whether any file of one kind reads the package's private assets.
+  let foreign_priv = index.foreign_priv
+  let said = fn(paths) {
+    case list.any(paths, set.contains(foreign_priv, _)) {
+      True -> MentionsPriv
+      False -> Silent
+    }
+  }
   let priv = tree.join(package.dir, "priv")
-  list.append(list.filter([priv], tree.is_dir(tree, _)), foreign)
+  Support(
+    erlang,
+    javascript,
+    said(erlang),
+    said(javascript),
+    list.filter([priv], tree.is_dir(tree, _)),
+  )
+}
+
+/// The foreign files and `priv` a unit's reached modules of one package
+/// need: the foreign source of each kind their `@external`s name, and
+/// `priv` when a reached module or a staged foreign file mentions it.
+fn needed(support: Support, reached: List(Source)) -> List(String) {
+  let kinds = list.flat_map(reached, fn(source) { source.foreign })
+  let erlang = list.contains(kinds, ErlangSource)
+  let javascript = list.contains(kinds, JavascriptSource)
+  let priv =
+    list.any(reached, fn(source) { source.priv == MentionsPriv })
+    || { erlang && support.erlang_priv == MentionsPriv }
+    || { javascript && support.javascript_priv == MentionsPriv }
+  list.flatten([
+    case erlang {
+      True -> support.erlang
+      False -> []
+    },
+    case javascript {
+      True -> support.javascript
+      False -> []
+    },
+    case priv {
+      True -> support.priv
+      False -> []
+    },
+  ])
 }
 
 /// A path dependency the closure never reaches still builds, so its source
@@ -313,12 +419,21 @@ fn untouched(tree: Tree, package: Package) -> List(String) {
 /// imports and whether it defines a test. Suites that share path
 /// dependencies share these reads.
 pub opaque type Index {
-  Index(sources: Dict(String, Source), unstageable: Set(String))
+  Index(
+    sources: Dict(String, Source),
+    unstageable: Set(String),
+    foreign_priv: Set(String),
+  )
 }
 
 /// What one Gleam file declares.
 type Source {
-  Source(imports: List(String), tests: Tests)
+  Source(
+    imports: List(String),
+    tests: Tests,
+    foreign: List(Foreign),
+    priv: Mentions,
+  )
 }
 
 /// Whether a module defines a function gleeunit runs.
@@ -335,21 +450,42 @@ type Tests {
 /// // gleam_suite.index(tree)
 /// ```
 pub fn index(tree: Tree) -> Index {
-  tree.files_under(tree, ".")
-  |> list.filter(string.ends_with(_, ".gleam"))
-  |> list.map(fn(path) {
-    let text = result.unwrap(tree.read(tree, path), "")
+  let all = tree.files_under(tree, ".")
+  let sources =
+    all
+    |> list.filter(string.ends_with(_, ".gleam"))
+    |> list.map(fn(path) {
+      let text = result.unwrap(tree.read(tree, path), "")
 
-    // A module that defines a test function is a unit.
-    let tests = case defines_test(text) {
-      True -> Tests
-      False -> NoTests
+      // A module that defines a test function is a unit.
+      let tests = case defines_test(text) {
+        True -> Tests
+        False -> NoTests
+      }
+
+      #(path, Source(imports(text), tests, externals(text), mentions(text)))
+    })
+    |> dict.from_list
+  let foreign_priv =
+    list.filter(all, fn(path) {
+      foreign_kind(path) != Error(Nil)
+      && mentions(result.unwrap(tree.read(tree, path), "")) == MentionsPriv
+    })
+    |> set.from_list
+  Index(sources, unstageable(tree), foreign_priv)
+}
+
+/// The kinds of foreign source a module's `@external` attributes name.
+fn externals(text: String) -> List(Foreign) {
+  lines_after(text, "@external(", [])
+  |> list.filter_map(fn(target) {
+    case target {
+      "erlang" -> Ok(ErlangSource)
+      "javascript" -> Ok(JavascriptSource)
+      _ -> Error(Nil)
     }
-
-    #(path, Source(imports(text), tests))
   })
-  |> dict.from_list
-  |> Index(unstageable(tree))
+  |> list.unique
 }
 
 /// Whether a module defines a public function whose name ends in `_test`

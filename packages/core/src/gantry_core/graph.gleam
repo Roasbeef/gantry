@@ -448,7 +448,11 @@ pub fn action_decoder() -> decode.Decoder(Action) {
   use after <- decode.optional_field("after", [], decode.list(decode.string))
   use timeout <- decode.optional_field("timeout", 300, decode.int)
   use git <- decode.optional_field("git", NoGit, metadata_decoder())
-  use caches <- decode.optional_field("caches", [], decode.list(cache_decoder()))
+  use caches <- decode.optional_field(
+    "caches",
+    [],
+    decode.list(cache_decoder()),
+  )
   decode.success(Action(
     name,
     argv,
