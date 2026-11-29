@@ -6,7 +6,7 @@ is open on purpose. It is rewritten at the end of each body of work and is
 not appended to. [Tour of the code](guide/tour.md) ·
 [Status](architecture/runtime.md#status)
 
-**This pass (2026-11-29).** Branch `claude/smart-test-diffing-0p2oke`, on
+**This pass (2026-11-29).** Branch `smart-test-diffing`, on
 `main` at `ff36c25`, adds suites: a manifest entry that runs a Go module's or
 a Gleam package's tests as one action per test unit, so an edit reruns only
 the units whose files it touched
