@@ -3,6 +3,7 @@
 import gantry/blobs
 import gantry/config.{type Config}
 import gantry/fault.{type Fault}
+import gantry/hints
 import gantry/internal/ffi_history
 import gantry/internal/ffi_presence
 import gantry/prepare
@@ -53,6 +54,7 @@ pub fn build(
   )
   use repo <- result.try(registered(cfg, request.build_repo(pinned)))
   use tasks <- result.try(prepare.build(cfg, repo, pinned))
+  let tasks = hints.order(repo.name, tasks)
   let id = request.build_id(pinned)
   let revision = request.revision(pinned)
   let target = request.target(pinned)
@@ -328,6 +330,7 @@ pub fn finish(
   use Nil <- result.try(verify_blobs(cfg.blobs, completion))
 
   use Nil <- result.try(store.finish(run, action, worker, serial, completion))
+  hints.record(run, action, serial, completion, unix_now())
 
   // The result is durable now, so the dashboard's history may show it. An
   // interrupted attempt lapses and is reassigned, so it stays unsettled and

@@ -46,7 +46,9 @@ needs a `Content-Length` and no `Transfer-Encoding`.
 
 A build request has `id`, `repo`, `revision` (a full lowercase 40-digit SHA),
 `target`, and optionally `action` (one ad hoc action, see
-[the CLI reference](cli.md#plan-and-run-a-build)). A submit request has `id`,
+[the CLI reference](cli.md#plan-and-run-a-build)) and `cache`. `"cache":
+"cold"` runs every action under a cache scope of its own, so it reuses no
+earlier proof and leaves none for later runs. The default is `"shared"`. A submit request has `id`,
 `repo`, and `pulls`, one to sixteen distinct PR numbers in integration order.
 Unknown keys are rejected with 400 (`unknown request field: NAME`).
 `/v1/plans` answers `{"revision": SHA, "actions": [...]}` with each action as

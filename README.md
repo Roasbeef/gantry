@@ -20,7 +20,7 @@ and the target branch still matches the tested base.
 | --- | --- |
 | **An API agents can use directly** | Preview the action graph, start a run with a caller-chosen ID, and pick it up in another session. JSON status identifies failed actions and points to their logs and artifacts. A separate, restricted action lets an agent investigate a specific failure. |
 | **One queue across projects** | Register multiple repositories and route their work to named pools. Add workers on the machines you want to use. A quorum of controllers shares the queue, so a worker can reach another controller when one goes down. |
-| **Work that survives unrelated edits** | Each action declares its own inputs and outputs. Gantry can reuse a result when its input bytes, upstream output bytes, image, and action definition match, even across different commits. Call your existing build tools from an action. |
+| **Work that survives unrelated edits** | Each action declares its own inputs and outputs. Gantry can reuse a result when its input bytes, upstream output bytes, image, and action definition match, even across different commits. A Go or Gleam test suite can run as one action per package or test module, so an edit reruns only the tests whose files it touched. Call your existing build tools from an action. |
 | **The tested commit is the merge** | Submit an ordered group of PRs and test them together. Gantry advances the target to the candidate it tested with a Git ref update guarded by the expected base. If the branch moves, the group needs to be tested against the new base. |
 
 Gantry runs builds on its own workers. Use plain Git and the HTTP API, or add
@@ -93,7 +93,9 @@ schema, inputs, and defaults without a controller connection.
 
 An agent can save the run ID and use `status` or `watch` after reconnecting.
 Use `blob <sha256>` to fetch a log or artifact from the result. Split a
-check into actions with narrow inputs to get finer-grained reuse.
+check into actions with narrow inputs to get finer-grained reuse, or declare
+a [suite](docs/integrating.md#run-only-the-tests-an-edit-reaches) and let
+Gantry split the tests for you.
 [Setup and submission walkthrough](docs/integrating.md) ·
 [Example with an artifact dependency](docs/examples/gantry.json)
 

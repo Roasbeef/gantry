@@ -16,7 +16,8 @@
 //// | `Build` | ID is one path component, repository is `owner/name`, revision is a full lowercase SHA-1, target is non-empty without control characters, and any ad hoc action passes `graph.validate_action` with no dependency or ordering edges. |
 //// | `Submit` | ID and repository as above, with one to sixteen distinct pull numbers in `1..9007199254740991`. |
 ////
-//// `submit` applies the group bounds through `valid_pulls`, and
+//// A build is `Shared` unless the body asks for `"cache": "cold"`, which
+//// `cold` records. `submit` applies the group bounds through `valid_pulls`, and
 //// `parse_submit` reads its three fields through `submit_decoder`.
 ////
 //// ## Unknown keys
@@ -50,6 +51,18 @@ pub const pull_limit = 16
 /// targets represent exactly.
 pub const largest_pull = 9_007_199_254_740_991
 
+/// Whether a build may reuse proofs that other runs left.
+pub type Cache {
+  /// The default: an action whose key has a passing proof reuses it.
+  Shared
+
+  /// Every action runs. The run's tasks carry a cache scope of their own,
+  /// so no earlier proof matches them and their proofs match no later run.
+  /// A scheduled full gate uses it to catch a result that changes with no
+  /// input changing, such as a date-dependent or flaky test.
+  Cold
+}
+
 /// A validated request to plan or admit one pinned build.
 pub opaque type Build {
   Build(
@@ -58,6 +71,7 @@ pub opaque type Build {
     revision: String,
     target: String,
     action: Option(graph.Action),
+    cache: Cache,
   )
 }
 
@@ -100,7 +114,7 @@ pub type Rejection {
   InvalidPulls
 }
 
-const build_keys = ["id", "repo", "revision", "target", "action"]
+const build_keys = ["id", "repo", "revision", "target", "action", "cache"]
 
 const submit_keys = ["id", "repo", "pulls"]
 
@@ -139,7 +153,18 @@ pub fn build(
     Some(action) -> check_action(action)
   })
 
-  Ok(Build(id, repo, revision, target, action))
+  Ok(Build(id, repo, revision, target, action, Shared))
+}
+
+/// The same build with every action run, reusing no earlier proof.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // request.cold(build) |> request.cache == request.Cold
+/// ```
+pub fn cold(request: Build) -> Build {
+  Build(..request, cache: Cold)
 }
 
 /// Check the fields of an ordered group request.
@@ -224,7 +249,7 @@ fn valid_pulls(pulls: List(Int)) -> Bool {
 pub fn parse_build(body: String) -> Result(Build, Rejection) {
   use value <- result.try(object(body))
   use Nil <- result.try(closed(value, build_keys, ""))
-  use #(id, repo, revision, target, action) <- result.try(
+  use #(id, repo, revision, target, action, cache) <- result.try(
     decode.run(value, build_decoder()) |> result.map_error(malformed("")),
   )
 
@@ -234,7 +259,13 @@ pub fn parse_build(body: String) -> Result(Build, Rejection) {
     Some(raw) -> decode_action(raw, "action.") |> result.map(Some)
   })
 
-  build(id, repo, revision, target, action)
+  use built <- result.map(build(id, repo, revision, target, action))
+
+  // Only the one spelling asks for a cold run.
+  case cache {
+    Cold -> cold(built)
+    Shared -> built
+  }
 }
 
 /// Read a submit request body.
@@ -332,7 +363,7 @@ fn malformed(prefix: String) -> fn(List(decode.DecodeError)) -> Rejection {
 /// Read the typed fields of a build request, keeping the action raw so its
 /// keys can be closed before decoding.
 fn build_decoder() -> decode.Decoder(
-  #(String, String, String, String, Option(Dynamic)),
+  #(String, String, String, String, Option(Dynamic), Cache),
 ) {
   use id <- decode.field("id", decode.string)
   use repo <- decode.field("repo", decode.string)
@@ -343,7 +374,20 @@ fn build_decoder() -> decode.Decoder(
     None,
     decode.optional(decode.dynamic),
   )
-  decode.success(#(id, repo, revision, target, action))
+  use cache <- decode.optional_field("cache", Shared, cache_decoder())
+  decode.success(#(id, repo, revision, target, action, cache))
+}
+
+/// Decode a cache mode. Only the two documented spellings decode.
+fn cache_decoder() -> decode.Decoder(Cache) {
+  use word <- decode.then(decode.string)
+
+  // A misspelling must not silently reuse proofs.
+  case word {
+    "shared" -> decode.success(Shared)
+    "cold" -> decode.success(Cold)
+    _ -> decode.failure(Shared, "\"shared\" or \"cold\"")
+  }
 }
 
 fn submit_decoder() -> decode.Decoder(#(String, String, List(Int))) {
@@ -366,12 +410,20 @@ fn submit_decoder() -> decode.Decoder(#(String, String, List(Int))) {
 /// // request.encode_build(build) |> json.to_string
 /// ```
 pub fn encode_build(request: Build) -> json.Json {
+  // A shared build encodes as it did before the key existed, so an older
+  // controller still accepts it.
+  let cache = case request.cache {
+    Shared -> []
+    Cold -> [#("cache", json.string("cold"))]
+  }
+
   json.object([
     #("id", json.string(request.id)),
     #("repo", json.string(request.repo)),
     #("revision", json.string(request.revision)),
     #("target", json.string(request.target)),
     #("action", json.nullable(request.action, graph.encode_action)),
+    ..cache
   ])
 }
 
@@ -413,6 +465,11 @@ pub fn target(request: Build) -> String {
 /// The validated ad hoc action of a build request, if it has one.
 pub fn action(request: Build) -> Option(graph.Action) {
   request.action
+}
+
+/// Whether a build request may reuse earlier proofs.
+pub fn cache(request: Build) -> Cache {
+  request.cache
 }
 
 /// The run ID of a submit request.

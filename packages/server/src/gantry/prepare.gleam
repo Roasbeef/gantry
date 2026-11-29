@@ -5,15 +5,20 @@ import gantry/config
 import gantry/fault.{type Fault}
 import gantry/git
 import gantry/github
+import gantry/manifest
 import gantry_core/chunks
 import gantry_core/graph
 import gantry_core/queue
 import gantry_core/request
+import gantry_core/suite
+import gantry_core/tree
+import gleam/dict
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import logging
 import simplifile
 
 /// Stage a pinned revision, including proposed changes to its manifest.
@@ -32,6 +37,14 @@ pub fn build(
   // this build. Its ad hoc action already passed the request rules.
   use s <- git.session(cfg, repo)
   use sha <- result.try(git.fetch(s, request.revision(pinned)))
+
+  // A cold build's tasks take a scope of their own, so they match no proof
+  // left by another run and leave none another run could match.
+  let scope = case request.cache(pinned) {
+    request.Shared -> "declared"
+    request.Cold -> "cold:" <> request.build_id(pinned)
+  }
+
   tasks(
     cfg,
     repo,
@@ -39,6 +52,7 @@ pub fn build(
     sha,
     sha,
     request.target(pinned),
+    scope,
     request.build_id(pinned),
     request.action(pinned),
   )
@@ -201,7 +215,7 @@ fn stage(
   pinned: List(queue.Member),
 ) -> Result(Prepared, Fault) {
   // A manifest the controller rejects ends the wait. Anything else retries.
-  case tasks(cfg, repo, s, base, commit, repo.target, "", None) {
+  case tasks(cfg, repo, s, base, commit, repo.target, "declared", "", None) {
     Error(fault.Invalid(detail)) -> Ok(Refusal(queue.Refused(detail)))
     Error(other) -> Error(other)
     Ok(plan) -> {
@@ -279,39 +293,39 @@ fn tasks(
   base: String,
   revision: String,
   target: String,
+  declared: String,
   id: String,
   adhoc: Option(graph.Action),
 ) -> Result(List(queue.Task), Fault) {
-  // An ad hoc result has a private cache scope. Declared targets share a
-  // scope. The request rules have already closed an ad hoc action over the
-  // staging rules and rejected its graph edges.
+  // One listing of the revision serves suite planning and every archive.
+  use entries <- result.try(git.listing(git.mirror_runner(s), revision))
+  let snap = snapshot(entries)
+
+  // An ad hoc result has a private cache scope. Declared targets share the
+  // `declared` scope unless the build is cold. The request rules have
+  // already closed an ad hoc action over the staging rules and rejected its
+  // graph edges.
   use #(actions, scope) <- result.try(case adhoc {
     Some(action) -> Ok(#([action], "ad-hoc:" <> id))
     None -> {
-      use #(status, oid) <- result.try(
-        git.raw(s, ["rev-parse", "--verify", base <> ":gantry.json"]),
-      )
+      use manifest <- result.try(manifest.read(git.mirror_runner(s), base))
+      use planned <- result.map(plan(
+        git.mirror_runner(s),
+        revision,
+        snap,
+        manifest,
+        target,
+      ))
 
-      // The commit is already local, so a nonzero exit means the manifest is
-      // missing, which is a refusal. A fault running Git stays an error.
-      use Nil <- result.try(case status {
-        0 -> Ok(Nil)
-        _ -> Error(fault.Invalid("revision has no gantry.json"))
+      // A widened suite still runs every test, and the log says why it
+      // could not be split.
+      list.each(planned.widened, fn(pair) {
+        logging.log(
+          logging.Notice,
+          "suite " <> pair.0 <> " runs as one action: " <> pair.1,
+        )
       })
-
-      use file <- result.try(git.command(s, ["unpack-file", string.trim(oid)]))
-
-      // The checkout lands beside the mirror, so remove it once it is read.
-      let path = s.dir <> "/" <> string.trim(file)
-      let read = simplifile.read(path)
-      let _ = simplifile.delete_file(path)
-      use manifest <- result.try(
-        read
-        |> result.replace_error(fault.Internal("cannot read build manifest")),
-      )
-      graph.compile(manifest, target)
-      |> result.map(fn(actions) { #(actions, "declared") })
-      |> result.map_error(fault.Invalid)
+      #(planned.actions, declared)
     }
   })
 
@@ -325,14 +339,15 @@ fn tasks(
     )),
   )
   use Nil <- result.try(
-    simplifile.write(
-      s.dir <> "/info/attributes",
-      "* -export-ignore -export-subst -text -crlf !eol -ident !filter !working-tree-encoding\n",
-    )
+    simplifile.write(s.dir <> "/info/attributes", git.raw_projection)
     |> result.replace_error(fault.Unavailable(
       "cannot protect raw Git projection",
     )),
   )
+
+  // A cache is mounted only for a repository the operator allows, and it is
+  // scoped to that repository, so the decision is part of the recipe.
+  let actions = list.map(actions, scope_caches(_, repo))
 
   // Every action of one commit shares its metadata archive, so it is built
   // once and only when some action declared it.
@@ -347,8 +362,7 @@ fn tasks(
   )
 
   list.try_map(actions, fn(action) {
-    use bytes <- result.try(archive(s, revision, action.inputs))
-    use source <- result.try(blobs.put_input(cfg.blobs, bytes))
+    use source <- result.try(source(cfg, s, revision, snap, action.inputs))
 
     // Only an action that declared metadata receives the archive.
     let git_input = case action.git {
@@ -378,6 +392,184 @@ fn tasks(
       repo.sandbox,
     ))
   })
+}
+
+/// Scope an action's caches to its repository, or drop them when the
+/// operator has not allowed the repository caches.
+fn scope_caches(action: graph.Action, repo: config.Repository) -> graph.Action {
+  // Only an allowed repository keeps its caches.
+  let caches = case repo.caches {
+    config.SlotCaches ->
+      list.map(action.caches, fn(cache) { graph.Cache(cache.name, repo.name) })
+    config.NoCaches -> []
+  }
+
+  graph.Action(..action, caches:)
+}
+
+/// One revision's files, indexed for planning and for selecting the files an
+/// action's inputs stage.
+pub opaque type Snapshot {
+  Snapshot(entries: dict.Dict(String, git.Entry), files: tree.Tree)
+}
+
+/// Index a revision's listing.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // prepare.snapshot(entries)
+/// ```
+pub fn snapshot(entries: List(git.Entry)) -> Snapshot {
+  let paths =
+    entries
+    |> list.filter(fn(entry) { entry.mode != git.directory })
+    |> list.map(fn(entry) { entry.path })
+  Snapshot(
+    list.map(entries, fn(entry) { #(entry.path, entry) }) |> dict.from_list,
+    tree.new(paths, dict.new()),
+  )
+}
+
+/// The files that staging `inputs` stages, sorted by path.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // prepare.selected(snapshot, ["src"])
+/// ```
+pub fn selected(snap: Snapshot, inputs: List(String)) -> List(git.Entry) {
+  tree.select(snap.files, inputs)
+  |> list.filter_map(dict.get(snap.entries, _))
+}
+
+/// What each input names at this revision: the mode and ID of the file or
+/// directory, or `absent`. Two revisions that agree on every input stage
+/// the same files, since a directory's ID covers everything below it.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // prepare.identity(snapshot, ["go.mod", "pkg"])
+/// // -> [#("go.mod", "100644 …"), #("pkg", "040000 …")]
+/// ```
+pub fn identity(
+  snap: Snapshot,
+  inputs: List(String),
+) -> List(#(String, String)) {
+  list.map(inputs, fn(input) {
+    // A path the revision does not hold is recorded as absent.
+    let named = case dict.get(snap.entries, input) {
+      Ok(entry) -> entry.mode <> " " <> entry.oid
+      Error(Nil) -> "absent"
+    }
+
+    #(input, named)
+  })
+}
+
+/// A declared target's actions once its suites are expanded, and the
+/// suites that could not be split, each with the planner's reason.
+pub type Planned {
+  Planned(actions: List(graph.Action), widened: List(#(String, String)))
+}
+
+/// Select a declared target's actions, expanding the suites it reaches
+/// against the revision's tree. In a run the manifest comes from the trusted
+/// base and the tree from the revision under test, as for every other
+/// input. A target that reaches no suite reads no file contents. The CLI's
+/// `affected` command plans through the same function over a checkout.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // prepare.plan(git.mirror_runner(s), commit, snapshot, manifest, "check")
+/// ```
+pub fn plan(
+  run: git.Runner,
+  revision: String,
+  snap: Snapshot,
+  manifest: String,
+  target: String,
+) -> Result(Planned, Fault) {
+  use parsed <- result.try(
+    graph.parse(manifest) |> result.map_error(fault.Invalid),
+  )
+  use suites <- result.try(
+    graph.target_suites(parsed, target) |> result.map_error(fault.Invalid),
+  )
+
+  // A target that reaches no suite needs no file contents.
+  use expansions <- result.try(case suites {
+    [] -> Ok([])
+    _ -> expand(run, revision, snap, suites)
+  })
+
+  let table = list.map(expansions, fn(e) { #(e.0, { e.1 }.actions) })
+  use actions <- result.map(
+    graph.select(parsed, target, dict.from_list(table))
+    |> result.map_error(fault.Invalid),
+  )
+  let widened =
+    list.filter_map(expansions, fn(e) {
+      result.map({ e.1 }.widened, fn(reason) { #(e.0, reason) })
+    })
+  Planned(actions, widened)
+}
+
+/// Plan each suite against the revision's files. Only the files a suite's
+/// planner reads are fetched.
+fn expand(
+  run: git.Runner,
+  revision: String,
+  snap: Snapshot,
+  suites: List(graph.Suite),
+) -> Result(List(#(String, suite.Expansion)), Fault) {
+  let wanted =
+    dict.keys(snap.entries)
+    |> list.filter(suite.wants(suites, _))
+    |> list.sort(string.compare)
+  use read <- result.try(git.contents(run, revision, wanted))
+  let context =
+    suite.context(suites, tree.with_contents(snap.files, dict.from_list(read)))
+  list.try_map(suites, fn(entry) {
+    suite.expand(entry, context)
+    |> result.map(fn(expansion) { #(entry.name, expansion) })
+    |> result.map_error(fault.Invalid)
+  })
+}
+
+/// The stored archive of an action's declared inputs. `git archive` writes
+/// the same bytes for the same paths, modes, and blobs, so the archive is
+/// remembered under a digest of each input and the Git ID it names
+/// (`identity`), and a later revision whose inputs name the same IDs reuses
+/// it without running Git. The key costs one lookup per input, however many
+/// files a directory holds. Units of a suite mostly see unchanged
+/// inputs, which is what makes one action per unit cheap to prepare.
+fn source(
+  cfg: config.Config,
+  s: git.Session,
+  revision: String,
+  snap: Snapshot,
+  inputs: List(String),
+) -> Result(queue.Input, Fault) {
+  let key =
+    identity(snap, inputs)
+    |> list.map(fn(pair) { pair.1 <> "\t" <> pair.0 })
+    |> list.prepend("gantry-input-v1")
+    |> string.join("\u{0000}")
+    |> fn(text) { blobs.digest(<<text:utf8>>) }
+
+  // A remembered archive whose object is still stored is the archive.
+  case blobs.recall_input(cfg.blobs, key) {
+    Ok(input) -> Ok(input)
+    Error(Nil) -> {
+      use bytes <- result.try(archive(s, revision, inputs))
+      use input <- result.try(blobs.put_input(cfg.blobs, bytes))
+      let _ = blobs.remember_input(cfg.blobs, key, input)
+      Ok(input)
+    }
+  }
 }
 
 /// The tar bytes of an action's declared inputs at a revision.

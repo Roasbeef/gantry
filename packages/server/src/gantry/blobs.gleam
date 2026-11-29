@@ -219,3 +219,70 @@ fn check_size(bytes: BitArray) -> Result(Nil, Fault) {
 fn sync(path: String) -> Result(Nil, Fault) {
   ffi_host.sync_path(path) |> result.map_error(fault.Unavailable)
 }
+
+/// Remember which stored input a key names, so a later preparation of the
+/// same files can skip building the archive. Losing the note only costs a
+/// rebuild, so it is renamed into place without a flush.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // blobs.remember_input(shared_root, listing_digest, queue.Whole(id))
+/// ```
+pub fn remember_input(
+  root: String,
+  key: String,
+  input: queue.Input,
+) -> Result(Nil, Fault) {
+  use Nil <- result.try(check_digest(key))
+  let directory = root <> "/inputs"
+
+  // The note names the layout, so a chunked archive is recalled as one.
+  let note = case input {
+    queue.Whole(id) -> "whole " <> id
+    queue.Chunked(id) -> "chunked " <> id
+  }
+
+  use Nil <- result.try(
+    simplifile.create_directory_all(directory)
+    |> result.replace_error(fault.Unavailable("cannot open input notes")),
+  )
+  let temporary = directory <> "/.note-" <> unique_suffix()
+  let written = {
+    use Nil <- result.try(
+      simplifile.write(note, to: temporary)
+      |> result.replace_error(fault.Unavailable("cannot write input note")),
+    )
+    simplifile.rename(temporary, directory <> "/" <> key)
+    |> result.replace_error(fault.Unavailable("cannot publish input note"))
+  }
+  let _ = simplifile.delete_file(temporary)
+  written
+}
+
+/// The stored input a key was remembered as, when its object is still
+/// published. A missing, unreadable, or dangling note is a miss.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // blobs.recall_input(shared_root, listing_digest)
+/// ```
+pub fn recall_input(root: String, key: String) -> Result(queue.Input, Nil) {
+  use Nil <- result.try(check_digest(key) |> result.replace_error(Nil))
+  use note <- result.try(
+    simplifile.read(root <> "/inputs/" <> key) |> result.replace_error(Nil),
+  )
+
+  // Only the two spellings written above are notes.
+  let input = case string.split(note, " ") {
+    ["whole", id] -> Ok(queue.Whole(id))
+    ["chunked", id] -> Ok(queue.Chunked(id))
+    _ -> Error(Nil)
+  }
+
+  use input <- result.try(input)
+  require(root, queue.input_digest(input))
+  |> result.replace(input)
+  |> result.replace_error(Nil)
+}

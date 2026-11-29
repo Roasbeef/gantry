@@ -16,5 +16,14 @@
       "timeout": 60
     }
   ],
-  "targets": {"check": ["collect"]}
+  "suites": [
+    {
+      "name": "units",
+      "language": "go",
+      "root": "mod",
+      "argv": ["sh", "-ec", "cd mod && test -f go.mod && ls {unit}/*_test.go && test \"$(ls -d */ | wc -l)\" -eq 1"],
+      "timeout": 60
+    }
+  ],
+  "targets": {"check": ["collect"], "units": ["units"]}
 }

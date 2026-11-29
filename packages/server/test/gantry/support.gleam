@@ -111,6 +111,7 @@ pub fn config_for(
       pool: "default",
       image: "image@sha256:" <> string.repeat("a", 64),
       sandbox: sandbox.Strict,
+      caches: config.NoCaches,
     )
   let cfg =
     config.Config(

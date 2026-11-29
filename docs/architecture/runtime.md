@@ -70,11 +70,12 @@ domain types, and construct the Docker environment from its allowlist.
 | --- | --- | --- |
 | `http_api.handle`, `api` | Role checks, request decoding, admission and receipt responses | `prepare`, `store`, and `blobs` |
 | `graph`, `queue` | Pure graph closure, cache keys, lease decisions, and submission transitions | Controllers supply data and persist the resulting `State` |
+| `suite`, `go_suite`, `gleam_suite`, `tree`, `affected` | Pure suite planning: one action per test unit with the exact files its imports reach, and the explanation `gantry affected` prints | `prepare` supplies the revision's file listing and the files a planner reads |
 | `layout`, `store`, `gantry_khepri_ffi` | The keys each operation reads, the plan it decides, and one atomic compare-and-write | Khepri and its Ra system |
 | `gantry/worker`, `worker/custody` | Slot lifecycle, journaled assignment and receipt, and publication replay | SQLite journal in the worker directory |
 | `worker/docker` | Input staging, Docker execution, output collection, and cleanup | Docker CLI through an Erlang port |
 | `worker/controllers` | Bounded HTTP requests, controller failover, and input digest checks | Gun through the HTTP FFI |
-| `prepare`, `git`, `submit` | Git input projection, candidate construction, and exact-ref reconciliation | Shared candidate bundle and remote Git ref |
+| `prepare`, `git`, `submit` | Git input projection, suite expansion, input archives remembered by Git ID, candidate construction, and exact-ref reconciliation | Shared candidate bundle, `<blobs>/inputs` notes, and remote Git ref |
 
 ## Start a controller and replica
 
@@ -158,7 +159,7 @@ deadline, before it gives the attempt up the same way.
 
 ```mermaid
 flowchart TB
-    P["prepare.build / graph.compile"] --> A["queue.admit"]
+    P["prepare.build / prepare.plan"] --> A["queue.admit"]
     P -->|"fetch, manifest, or staging error"| H["http_api.respond"]
     A --> C["queue.claim"]
     A -->|"queue refusal"| H
@@ -178,11 +179,18 @@ flowchart TB
     F -->|"accepted or inactive lease"| T["custody.acknowledge"]
 ```
 
-1. **Prepare.** `prepare.build` fetches the immutable revision. For a
-   declared target, `graph.compile` validates the manifest, orders its
-   actions, and selects the target's dependency closure. For an ad hoc
-   action, `graph.validate_action` checks the action and preparation
-   uses the run ID in its cache scope.
+1. **Prepare.** `prepare.build` fetches the immutable revision and lists
+   its files with their Git IDs. For a declared target, `graph.parse`
+   validates the manifest and `prepare.plan` expands each suite the target
+   reaches into one action per test unit, reading only the files the
+   planners want ([ADR 004](../adr/004-suites-select-tests-through-the-cache.md)).
+   `graph.select` then orders the actions and selects the target's
+   dependency closure. Each action's source archive is keyed by the Git ID
+   each input names and reused from `<blobs>/inputs` when an earlier run
+   staged the same IDs. For an ad hoc action, `graph.validate_action`
+   checks the action and preparation uses the run ID in its cache scope,
+   and a cold build (`"cache": "cold"`) does the same for its declared
+   actions.
 2. **Claim.** The worker posts to `/v1/claims`. `queue.claim` expires lapsed
    leases, returns an existing active assignment for that worker, or looks
    for ready work in enrollment order ([how work is spread](../scheduling.md)). A compatible action requires passing results
@@ -475,7 +483,11 @@ groups, retention, and a guarded landing against a local bare remote.
 **Verified live on GitHub:** exact landing, PR reconciliation, and idempotent
 workflow comments on a disposable, unprotected target branch
 ([pilot](../integrating.md#check-a-live-deployment)).
-**Built and verified locally:** a read-only fleet snapshot (`GET /v1/fleet`),
+**Built and verified locally:** suites that run one action per Go package or
+Gleam test module, so an edit reruns only the units whose files it touched,
+and `gantry affected` to explain it
+([ADR 004](../adr/004-suites-select-tests-through-the-cache.md)); a
+read-only fleet snapshot (`GET /v1/fleet`),
 an optional view token, and the dashboard that `gantryd` serves at `/ui`
 ([design note](../design-notes/dashboard.md)).
 

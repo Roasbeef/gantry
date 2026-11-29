@@ -710,6 +710,7 @@ fn action(settings: Settings) -> graph.Action {
     after: [],
     timeout: 10,
     git: graph.NoGit,
+    caches: [],
   )
 }
 

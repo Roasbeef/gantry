@@ -27,6 +27,8 @@
 //// `landings` hands each lane's intent to the reconciler and
 //// `record_landing` resolves exactly that intent. `retain` drops the oldest
 //// terminal runs and bounds the proof index, which keeps `cached` working.
+//// A reuse `remember`s its proof again, so the index is ordered by last use
+//// and retention drops the proofs no run has needed for longest.
 ////
 //// ## Step transitions
 ////
@@ -61,7 +63,9 @@
 //// `record_landing` accept only the live generation and the exact intent.
 //// Failure text is capped at `max_detail_bytes` where it is recorded. A retry
 //// of an admitted run is accepted when `same_tasks` finds the same staged
-//// tasks, ignoring the rebuilt Git metadata blob.
+//// tasks in any order, ignoring the rebuilt Git metadata blob. `claim`
+//// offers a run's pending work in task order, which `gantry_core/schedule`
+//// chooses at admission.
 
 import gantry_core/graph.{type Action}
 import gantry_core/sandbox
@@ -551,10 +555,15 @@ fn same_request(
 /// pack differently each time, so its blob digest is not compared. The recipe
 /// already covers it, since a Shallow action's recipe names the commit.
 fn same_tasks(prior: List(Task), tasks: List(Task)) -> Bool {
-  let erase = fn(task: Task) {
-    Task(..task, git: option.map(task.git, fn(_) { Whole("") }))
+  // The order a run's work is offered in comes from scheduling hints, which
+  // may differ between two admissions of the same request.
+  let erase = fn(tasks: List(Task)) {
+    list.map(tasks, fn(task: Task) {
+      Task(..task, git: option.map(task.git, fn(_) { Whole("") }))
+    })
+    |> list.sort(fn(a, b) { string.compare(a.action.name, b.action.name) })
   }
-  list.map(prior, erase) == list.map(tasks, erase)
+  erase(prior) == erase(tasks)
 }
 
 /// The branch and members a submission was admitted with.
@@ -896,10 +905,13 @@ fn allocate(
 ) -> #(State, Option(Assignment)) {
   let task = ready.work.task
 
-  // A cache hit advances the graph. A miss spends this worker's slot.
+  // A cache hit advances the graph and renews the proof, so retention keeps
+  // what is in use. A miss spends this worker's slot.
   case cached(state, run.repo, ready.key) {
     Ok(proof) -> {
-      let state = replace_work(state, run, task.action.name, Reused(proof))
+      let state =
+        replace_work(state, run, task.action.name, Reused(proof))
+        |> remember(run.repo, proof)
       offer(state, state.runs, ask)
     }
     Error(Nil) -> {

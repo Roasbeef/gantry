@@ -8,7 +8,9 @@
 //// `session` takes the repository's lock, creates the mirror on first use
 //// with `open`, and runs the caller's work against it. `fetch` resolves a
 //// ref or object to a commit, `command` and `ancestor` read it, and
-//// `preserve` publishes a candidate bundle. The lock is a node-local OTP
+//// `preserve` publishes a candidate bundle. `listing` lists a revision's
+//// files with their blob IDs and `contents` reads the few a suite planner
+//// needs, through a `Runner` over the mirror or, for the CLI, a checkout. The lock is a node-local OTP
 //// global lock keyed by repository name. It serializes the shared state
 //// that concurrent Git processes would corrupt: `FETCH_HEAD`, the
 //// `refs/heads/candidate` name, the attributes file and the archive scratch
@@ -24,13 +26,16 @@
 //// `preserve` writes a candidate bundle under a random name in shared
 //// storage, flushes it with `sync`, and renames it into place.
 
+import envoy
 import gantry/blobs
 import gantry/config
 import gantry/fault.{type Fault}
 import gantry/internal/ffi_host
 import gantry/internal/ffi_lock
 import gantry/internal/ffi_worker
+import gantry_core/chunks
 import gleam/bit_array
+import gleam/bool
 import gleam/int
 import gleam/list
 import gleam/result
@@ -508,4 +513,215 @@ pub fn shallow_metadata(s: Session, commit: String) -> Result(BitArray, Fault) {
   let _ = simplifile.delete(work)
   let _ = simplifile.delete(tar)
   built
+}
+
+/// The most bytes a revision's file listing may take. Git writes about 60
+/// bytes per file, so the bound admits about a million files.
+pub const listing_limit = 67_108_864
+
+/// Run Git with structured arguments and return at most `limit` bytes of
+/// its standard output, or a fault for a failed, clipped, or late command.
+pub type Runner =
+  fn(List(String), Int) -> Result(BitArray, Fault)
+
+/// One entry a revision tracks: its path, its mode (which `git archive`
+/// carries as the executable bit or a symlink, and `040000` for a
+/// directory), and its blob or tree ID. Git's ID of a directory is a digest
+/// of everything below it, which is what lets an input be keyed by one ID.
+pub type Entry {
+  Entry(path: String, mode: String, oid: String)
+}
+
+/// A runner over this session's mirror.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // git.listing(git.mirror_runner(s), commit)
+/// ```
+pub fn mirror_runner(s: Session) -> Runner {
+  let dir = s.dir
+  let env = s.env
+  fn(args, limit) {
+    let reply = capture(["-C", dir, ..args], env, limit)
+
+    // A timeout can leave lock files that would fail every later call.
+    case reply {
+      Error(fault.Unavailable("Git did not return" <> _)) -> clear_locks(dir)
+      Ok(_) | Error(_) -> Nil
+    }
+
+    reply
+  }
+}
+
+/// A runner over a working checkout, for the CLI. It inherits the user's
+/// Git configuration and environment.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // git.listing(git.checkout_runner("."), "HEAD")
+/// ```
+pub fn checkout_runner(directory: String) -> Runner {
+  fn(args, limit) { capture(["-C", directory, ..args], [], limit) }
+}
+
+/// Every file and directory a revision tracks, with the root as `"."`.
+/// Submodule entries are left out, since `git archive` stages nothing for
+/// them.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // git.listing(run, commit)
+/// // -> Ok([Entry(".", "040000", "…"), Entry("go.mod", "100644", "…")])
+/// ```
+pub fn listing(run: Runner, revision: String) -> Result(List(Entry), Fault) {
+  use root <- result.try(run(
+    ["rev-parse", "--verify", revision <> "^{tree}"],
+    4096,
+  ))
+  use root <- result.try(
+    bit_array.to_string(root)
+    |> result.replace_error(fault.Unavailable("unreadable tree ID")),
+  )
+  use bytes <- result.try(run(
+    ["ls-tree", "-r", "-t", "-z", "--full-tree", revision <> "^{tree}"],
+    listing_limit,
+  ))
+  use text <- result.try(
+    bit_array.to_string(bytes)
+    |> result.replace_error(fault.Invalid(
+      "revision has a path that is not UTF-8",
+    )),
+  )
+  string.split(text, "\u{0000}")
+  |> list.filter_map(fn(record) {
+    use #(meta, path) <- result.try(string.split_once(record, "\t"))
+
+    // Each record is `<mode> <type> <oid>`. A commit is a submodule.
+    case string.split(meta, " ") {
+      [mode, "blob", oid] | [mode, "tree", oid] -> Ok(Entry(path, mode, oid))
+      _ -> Error(Nil)
+    }
+  })
+  |> list.prepend(Entry(".", directory, string.trim(root)))
+  |> Ok
+}
+
+/// The attributes every projection of a revision uses. Git gives
+/// `info/attributes` the highest priority, so these fix export and checkout
+/// conversions and a repository's own `.gitattributes` cannot omit or
+/// rewrite an input.
+pub const raw_projection =
+  "* -export-ignore -export-subst -text -crlf !eol -ident !filter !working-tree-encoding\n"
+
+/// The mode Git gives a directory.
+pub const directory = "040000"
+
+/// Read the text of the named files at a revision with one `git archive`.
+/// A file that is not UTF-8 is left out, which a planner treats as a file
+/// it cannot read.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // git.contents(run, commit, ["go.mod"])
+/// // -> Ok([#("go.mod", "module m\n")])
+/// ```
+pub fn contents(
+  run: Runner,
+  revision: String,
+  paths: List(String),
+) -> Result(List(#(String, String)), Fault) {
+  use <- bool.guard(paths == [], Ok([]))
+  use common <- result.try(run(
+    ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    4096,
+  ))
+  use common <- result.try(
+    bit_array.to_string(common)
+    |> result.replace_error(fault.Unavailable("unreadable Git directory")),
+  )
+  let tmp = envoy.get("TMPDIR") |> result.unwrap("/tmp")
+  let view = tmp <> "/gantry-plan-" <> blobs.unique_suffix() <> ".git"
+
+  // A repository's own attributes can drop paths from `git archive` or
+  // rewrite them. The planner reads through a throwaway bare repository
+  // that borrows the objects and fixes the attributes, so a planned file is
+  // read exactly as the archive that stages it, in a mirror or a checkout.
+  let read = {
+    use _ <- result.try(run(
+      ["init", "--bare", "--quiet", "--template=", view],
+      4096,
+    ))
+    use Nil <- result.try(
+      simplifile.write(
+        string.trim(common) <> "/objects\n",
+        to: view <> "/objects/info/alternates",
+      )
+      |> result.try(fn(_) { simplifile.create_directory_all(view <> "/info") })
+      |> result.try(fn(_) {
+        simplifile.write(raw_projection, to: view <> "/info/attributes")
+      })
+      |> result.replace_error(fault.Unavailable("cannot prepare planning view")),
+    )
+
+    // Literal pathspecs keep a file name such as `a*b` from matching others.
+    run(
+      list.append(
+        [
+          "--git-dir=" <> view,
+          "--literal-pathspecs",
+          "archive",
+          "--format=tar",
+          revision <> "^{tree}",
+          "--",
+        ],
+        paths,
+      ),
+      chunks.input_limit,
+    )
+  }
+  let _ = simplifile.delete(view)
+  use bytes <- result.try(read)
+  use members <- result.map(
+    ffi_worker.regular_files(bytes) |> result.map_error(fault.Unavailable),
+  )
+  list.filter_map(members, fn(member) {
+    let #(name, bytes) = member
+    bit_array.to_string(bytes) |> result.map(fn(text) { #(name, text) })
+  })
+}
+
+/// Run Git and keep its standard output as bytes, up to `limit`. Output
+/// past the limit is a refusal, since a clipped listing would plan from a
+/// partial tree.
+fn capture(
+  args: List(String),
+  env: List(#(String, String)),
+  limit: Int,
+) -> Result(BitArray, Fault) {
+  use reply <- result.try(
+    ffi_host.capture(
+      "git",
+      args,
+      ffi_host.Inherit(env),
+      ffi_host.Stdout,
+      limit + 1,
+      120_000,
+    )
+    |> result.map_error(fault.Unavailable),
+  )
+
+  // Only a complete capture of a zero exit is the whole answer.
+  case reply.exit, reply.capture {
+    ffi_host.Exited(0), ffi_host.Complete -> Ok(reply.bytes)
+    ffi_host.Exited(0), ffi_host.Clipped ->
+      Error(fault.Invalid("Git output exceeds the planning limit"))
+    ffi_host.Exited(_), _ -> Error(fault.Unavailable("Git operation failed"))
+    ffi_host.TimedOut, _ ->
+      Error(fault.Unavailable("Git did not return after its wall deadline"))
+  }
 }

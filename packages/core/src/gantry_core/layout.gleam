@@ -35,7 +35,7 @@
 //// | `landing/<seq>` | The run's ID | Runs `landings` can act on |
 //// | `done/<seq>` | The run's ID | Finished runs, oldest first, for retention |
 //// | `proof/<repo>/<recipe>` | Proofs with their numbers | Reuse by key |
-//// | `proofs/<n>` | The proof's group | Oldest proofs, for retention |
+//// | `proofs/<n>` | The proof's group | Proofs by last use, oldest first, for retention. A claim that reuses a proof renumbers it (`renew`) |
 ////
 //// A name inside a key is `x` followed by its hex, so no name can hold a
 //// path separator, and a counter is zero padded, so keys sort in order.
@@ -976,9 +976,9 @@ fn claim_from(
             ),
           )
         }
-        False -> Ok(finish_claim(scan, next, assignment, expects))
+        False -> finish_claim(reader, scan, groups, next, assignment, expects)
       }
-    _, _ -> Ok(finish_claim(scan, next, assignment, expects))
+    _, _ -> finish_claim(reader, scan, groups, next, assignment, expects)
   }
 }
 
@@ -1008,15 +1008,24 @@ fn overtook_unread(scan: Scan, job: queue.Assignment) -> Bool {
 
 /// Turn the last state of a claim into its plan.
 fn finish_claim(
+  reader: Reader,
   scan: Scan,
+  groups: List(Group),
   next: State,
   assignment: Option(queue.Assignment),
   expects: List(Expect),
-) -> Plan(Option(queue.Assignment)) {
+) -> Result(Plan(Option(queue.Assignment)), Failure) {
   let before = serial_of(scan.serial.1)
+  use #(renewals, renewal_expects) <- result.map(renew(
+    reader,
+    scan.read,
+    groups,
+    next,
+  ))
   let expects =
     list.flatten([
       expects,
+      renewal_expects,
       case scan.empty, assignment {
         True, None -> [Keys(["ready", name(scan.ask.pool)], [])]
         _, _ -> []
@@ -1027,11 +1036,99 @@ fn finish_claim(
       },
     ])
   let writes =
-    list.append(
+    list.flatten([
       counter_writes(counter_key("serial"), before, next.serial),
       run_writes(scan.read, next.runs, 0),
-    )
+      renewals,
+    ])
   Plan(expects, writes, assignment)
+}
+
+/// The writes that renew every proof this claim reused, as `queue.claim`
+/// does: each takes a new number above the proof counter, the most recently
+/// reused highest, so retention drops the proofs unused for longest. A claim
+/// that reused nothing reads and writes no proof state.
+fn renew(
+  reader: Reader,
+  read: List(Stored),
+  groups: List(Group),
+  next: State,
+) -> Result(#(List(Write), List(Expect)), Failure) {
+  let reused = newly_reused(read, next)
+  let renewed = list.filter(next.cache, list.contains(reused, _))
+  use <- bool.guard(renewed == [], Ok(#([], [])))
+  use #(proofs, proofs_text) <- result.map(counter(
+    reader,
+    counter_key("proofs"),
+  ))
+  let count = list.length(renewed)
+
+  // The list is newest first, so the first entry takes the highest number.
+  let numbers =
+    list.index_map(renewed, fn(entry, index) {
+      #(entry, proofs + count - index)
+    })
+  let writes =
+    list.flat_map(groups, fn(group) {
+      let moved =
+        list.filter_map(group.proofs, fn(one) {
+          list.key_find(numbers, one.remembered)
+          |> result.map(fn(number) { #(one, number) })
+        })
+
+      // A group none of whose proofs was reused is left as it is.
+      case moved {
+        [] -> []
+        _ -> {
+          let proofs =
+            list.map(group.proofs, fn(one) {
+              list.key_find(numbers, one.remembered)
+              |> result.map(fn(number) { Numbered(number, one.remembered) })
+              |> result.unwrap(one)
+            })
+            |> list.sort(fn(a, b) { int.compare(b.number, a.number) })
+          let order =
+            list.flat_map(moved, fn(pair) {
+              let #(one, number) = pair
+              [
+                Delete(["proofs", pad(one.number)]),
+                Put(["proofs", pad(number)], group_pointer(one.remembered)),
+              ]
+            })
+          [store_group(group.key, proofs), ..order]
+        }
+      }
+    })
+  #(
+    list.append(
+      counter_writes(counter_key("proofs"), proofs, proofs + count),
+      writes,
+    ),
+    [Is(counter_key("proofs"), proofs_text)],
+  )
+}
+
+/// The proofs whose actions this claim turned `Reused`.
+fn newly_reused(read: List(Stored), next: State) -> List(queue.Remembered) {
+  list.flat_map(next.runs, fn(run) {
+    let before =
+      list.find(read, fn(stored) { stored.run.id == run.id })
+      |> result.map(fn(stored) { stored.run.work })
+      |> result.unwrap([])
+    list.filter_map(run.work, fn(work) {
+      let was =
+        list.find(before, fn(old) {
+          old.task.action.name == work.task.action.name
+        })
+
+      // Only a step that became `Reused` in this claim renews its proof.
+      case work.step, was {
+        queue.Reused(_), Ok(queue.Work(_, queue.Reused(_))) -> Error(Nil)
+        queue.Reused(proof), _ -> Ok(queue.Remembered(run.repo, proof))
+        _, _ -> Error(Nil)
+      }
+    })
+  })
 }
 
 fn serial_of(text: Option(String)) -> Int {

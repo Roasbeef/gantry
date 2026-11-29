@@ -34,6 +34,7 @@ check:
 	cd packages/core && gleam format --check src test && gleam build --warnings-as-errors && gleam test && gleam test --target javascript
 	cd packages/server && gleam format --check src test && gleam build --warnings-as-errors && gleam test
 	cd packages/dashboard && gleam format --check src test && gleam build --warnings-as-errors && gleam test
+	cd packages/pipeline && gleam format --check src test && gleam build --warnings-as-errors && gleam test && gleam test --target javascript
 	bash scripts/dashboard_assets.sh --check
 	bash scripts/dashboard_assets.sh --self-test
 	$(MAKE) lint
@@ -43,6 +44,7 @@ fmt:
 	cd packages/core && gleam format src test
 	cd packages/server && gleam format src test
 	cd packages/dashboard && gleam format src test
+	cd packages/pipeline && gleam format src test
 
 .PHONY: lint
 lint:

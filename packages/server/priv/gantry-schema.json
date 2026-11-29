@@ -2,6 +2,49 @@
   "schema_version": 1,
   "positional_separator": "Use -- before positional arguments that begin with a dash.",
   "commands": {
+    "affected": {
+      "description": "Report which actions of a target the commits from BASE to HEAD make run again, planned from the checkout in the working directory. Needs no controller or credentials.",
+      "usage": "gantry affected TARGET BASE [HEAD]",
+      "output": "json",
+      "effect": "read the local Git checkout",
+      "positionals": [
+        {
+          "name": "TARGET",
+          "schema": {
+            "$ref": "#/$defs/target"
+          },
+          "required": true
+        },
+        {
+          "name": "BASE",
+          "schema": {
+            "type": "string",
+            "format": "git-revision"
+          },
+          "required": true
+        },
+        {
+          "name": "HEAD",
+          "schema": {
+            "type": "string",
+            "format": "git-revision"
+          },
+          "required": false
+        }
+      ],
+      "options": [
+        "--output"
+      ],
+      "response_fields": [
+        "target",
+        "base",
+        "head",
+        "actions",
+        "affected",
+        "widened",
+        "verdicts"
+      ]
+    },
     "plan": {
       "description": "Resolve the action graph for a pinned build.",
       "usage": "gantry plan ID REPO COMMIT TARGET [AD_HOC_ACTION.json]",
@@ -552,6 +595,14 @@
               "type": "null"
             }
           ]
+        },
+        "cache": {
+          "enum": [
+            "shared",
+            "cold"
+          ],
+          "default": "shared",
+          "description": "cold runs every action under a cache scope of its own, reusing no earlier proof and leaving none for later runs."
         }
       },
       "required": [
@@ -583,6 +634,13 @@
             "inputs": [],
             "outputs": []
           }
+        },
+        {
+          "id": "nightly-123",
+          "repo": "owner/project",
+          "revision": "0123456789abcdef0123456789abcdef01234567",
+          "target": "check",
+          "cache": "cold"
         }
       ]
     },

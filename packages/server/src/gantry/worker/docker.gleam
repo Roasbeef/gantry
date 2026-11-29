@@ -487,8 +487,12 @@ pub fn cleanup(
   limits: Limits,
   name: String,
 ) -> Result(Nil, Fault) {
-  use _ <- result.try(remove_container(name))
-  use _ <- result.try(remove_container(name <> "-collector"))
+  // One call removes both containers. Either may be absent: an action
+  // without outputs never has a collector.
+  use _ <- result.try(control(
+    ["rm", "-fv", name, name <> "-collector"],
+    "no such container",
+  ))
 
   // The attempt cgroup goes once no container can hold a process in it.
   use Nil <- result.try(case limits.userns_cgroup {
@@ -908,68 +912,89 @@ fn run(
   start: fn() -> Result(Nil, String),
   spool: fn(BitArray) -> Result(String, String),
 ) -> Result(queue.Completion, Fault) {
-  use _ <- result.try(control(
-    [
-      "volume",
-      "create",
-      "--driver",
-      "local",
-      "--opt",
-      "type=tmpfs",
-      "--opt",
-      "device=tmpfs",
-      "--opt",
-      // The action runs as 65534, and Git refuses a worktree another user owns.
-      "o=size="
-        <> limits.workspace
-        <> "m,nr_inodes=1048576,mode=1777,uid=65534,gid=65534",
-      name,
-    ],
-    "",
-  ))
+  // An action that declares outputs needs them read after it exits, so its
+  // workspace is a volume a read-only collector also mounts. An action with
+  // none, such as a test unit, gets a private tmpfs instead, which saves the
+  // volume, the collector, and their removal: four Docker calls per action.
+  let workspace =
+    "size="
+    <> limits.workspace
+    <> "m,nr_inodes=1048576,mode=1777,uid=65534,gid=65534"
   let mount = "type=volume,src=" <> name <> ",dst=/work,volume-nocopy"
-  use _ <- result.try(control(
-    list.append(["run", "-d", ..list.append(restrictions, collector_limits)], [
-      "--name",
-      name <> "-collector",
-      "--mount",
-      mount <> ",readonly",
-      "--memory=128m",
-      "--cpus=0.25",
-      "--entrypoint",
-      "/bin/sleep",
-      collector,
-      "7200",
-    ]),
-    "",
-  ))
+
+  // Only an action with outputs needs the volume and the collector.
+  use workspace_flags <- result.try(case task.action.outputs {
+    [] -> Ok(["--tmpfs", "/work:rw,exec,nosuid,nodev," <> workspace])
+    [_, ..] -> {
+      use _ <- result.try(control(
+        [
+          "volume",
+          "create",
+          "--driver",
+          "local",
+          "--opt",
+          "type=tmpfs",
+          "--opt",
+          "device=tmpfs",
+          "--opt",
+          // The action runs as 65534, and Git refuses a worktree another user
+          // owns.
+          "o=" <> workspace,
+          name,
+        ],
+        "",
+      ))
+      use _ <- result.map(control(
+        list.append(
+          ["run", "-d", ..list.append(restrictions, collector_limits)],
+          [
+            "--name",
+            name <> "-collector",
+            "--mount",
+            mount <> ",readonly",
+            "--memory=128m",
+            "--cpus=0.25",
+            "--entrypoint",
+            "/bin/sleep",
+            collector,
+            "7200",
+          ],
+        ),
+        "",
+      ))
+      ["--mount", mount]
+    }
+  })
+
+  use cache_flags <- result.try(caches(directory, task))
   use identity <- result.try(control(
-    list.append(["create", ..flags], [
+    list.append(["create", ..list.append(flags, cache_flags)], [
       "--name",
       name,
-      "--mount",
-      mount,
-      "--workdir",
-      "/work",
-      ..list.append(
-        list.flat_map(archives(task), fn(file) {
-          ["--mount", bind(directory, file)]
-        }),
-        [
-          "--entrypoint",
-          "/bin/sh",
-          task.image,
-          "-c",
-          // Unpack each staged archive in order: source, metadata, dependencies.
-          "set -eu; "
-            <> string.concat(
-            list.map(archives(task), fn(file) { "tar xf /" <> file <> "; " }),
-          )
-            <> "exec \"$@\"",
-          "gantry",
-          ..task.action.argv
-        ],
-      )
+      ..list.append(workspace_flags, [
+        "--workdir",
+        "/work",
+        ..list.append(
+          list.flat_map(archives(task), fn(file) {
+            ["--mount", bind(directory, file)]
+          }),
+          [
+            "--entrypoint",
+            "/bin/sh",
+            task.image,
+            "-c",
+            // Unpack each staged archive in order: source, metadata,
+            // dependencies.
+            "set -eu; "
+              <> string.concat(
+              list.map(archives(task), fn(file) { "tar xf /" <> file <> "; " }),
+            )
+              <> "exec \"$@\"",
+            "gantry",
+            ..task.action.argv
+          ],
+        )
+      ])
     ]),
     "",
   ))
@@ -1020,7 +1045,9 @@ fn run(
             int.parse(number)
             |> result.replace_error(Unavailable("invalid Docker exit code")),
           )
-          let _ = remove_container(name)
+
+          // The slot's cleanup removes the container once the result is
+          // journaled, so this attempt spends no call on it here.
           complete(
             name,
             task.action.outputs,
@@ -1036,6 +1063,81 @@ fn run(
       }
     }
   }
+}
+
+/// Mount each cache the task names, scoped by preparation to a repository,
+/// from a volume this slot keeps for that repository, image, and name. A
+/// volume is created on first use and handed to the action's user by a
+/// one-off container, and a marker in the slot directory records that, so
+/// later attempts spend no Docker call on it. Deleting a volume needs its
+/// marker deleted too, or the next action finds it owned by root.
+fn caches(staging: String, task: queue.Task) -> Result(List(String), Fault) {
+  // The attempt stages under the slot's directory, which names the slot.
+  let directory = case string.split(staging, "/") |> list.reverse {
+    [_, ..rest] -> string.join(list.reverse(rest), "/")
+    [] -> staging
+  }
+
+  let markers = directory <> "/caches"
+  list.filter(task.action.caches, fn(cache) { cache.scope != "" })
+  |> list.try_map(fn(cache) {
+    let volume =
+      "gantry-cache-"
+      <> string.slice(
+        blobs.digest(<<
+          directory:utf8, 0, cache.scope:utf8, 0, task.image:utf8, 0,
+          cache.name:utf8,
+        >>),
+        0,
+        32,
+      )
+    let marker = markers <> "/" <> volume
+
+    // A cache already prepared on this slot is mounted as it is.
+    use Nil <- result.try(case simplifile.is_file(marker) {
+      Ok(True) -> Ok(Nil)
+      Ok(False) | Error(_) -> prepare_cache(volume, markers, marker)
+    })
+
+    Ok(["--mount", "type=volume,src=" <> volume <> ",dst=/cache/" <> cache.name])
+  })
+  |> result.map(list.flatten)
+}
+
+/// Create a cache volume and give its root to the unprivileged user every
+/// action runs as.
+fn prepare_cache(
+  volume: String,
+  markers: String,
+  marker: String,
+) -> Result(Nil, Fault) {
+  use _ <- result.try(control(
+    ["volume", "create", "--label", "gantry.cache=1", volume],
+    "",
+  ))
+  use _ <- result.try(control(
+    [
+      "run",
+      "--rm",
+      "--pull=never",
+      "--network=none",
+      "--cap-drop=ALL",
+      "--cap-add=CHOWN",
+      "--user=0:0",
+      "--log-driver=none",
+      "--mount",
+      "type=volume,src=" <> volume <> ",dst=/c",
+      "--entrypoint",
+      "/bin/chown",
+      collector,
+      "65534:65534",
+      "/c",
+    ],
+    "",
+  ))
+  simplifile.create_directory_all(markers)
+  |> result.try(fn(_) { simplifile.write("", to: marker) })
+  |> result.replace_error(Unavailable("could not record a prepared cache"))
 }
 
 /// What the parked Docker client owner is told to do: `Launch` the client

@@ -24,6 +24,7 @@
 
 import gantry/config.{type Config}
 import gantry/fault.{type Fault}
+import gantry/hints
 import gantry/prepare
 import gantry/store
 import gantry/submit
@@ -184,7 +185,8 @@ fn prepare_one(
 
   // A built candidate and a refusal are both durable outcomes.
   let recorded = case outcome {
-    prepare.Ready(candidate, tasks) -> Ok(#(candidate, tasks))
+    prepare.Ready(candidate, tasks) ->
+      Ok(#(candidate, hints.order(repo.name, tasks)))
     prepare.Refusal(failure) -> Error(failure)
   }
 

@@ -316,3 +316,69 @@ pub fn a_replayed_build_may_rebuild_its_git_metadata_blob_test() {
   let assert Error(_) =
     queue.admit(state, "r", "repo", "s", "check", queue.Build, [other])
 }
+
+/// Admit one build of a single task, run it to a passing proof, and return
+/// the state.
+fn pass(
+  state: queue.State,
+  id: String,
+  t: queue.Task,
+  now: Int,
+) -> queue.State {
+  let assert Ok(#(state, _)) =
+    queue.admit(state, id, "repo", "s", "check", queue.Build, [t])
+  let assert #(state, Some(job)) = queue.claim(state, "w", "pool", now)
+  let assert Ok(state) =
+    queue.finish(
+      state,
+      id,
+      t.action.name,
+      "w",
+      queue.lease_serial(job.lease),
+      queue.Succeeded([], "log"),
+    )
+  state
+}
+
+pub fn retention_keeps_the_proof_used_last_test() {
+  let shared =
+    queue.whole_task(
+      action("build", []),
+      "s",
+      "shared",
+      "pool",
+      "image",
+      sandbox.Strict,
+    )
+  let other =
+    queue.whole_task(
+      action("lint", []),
+      "s",
+      "other",
+      "pool",
+      "image",
+      sandbox.Strict,
+    )
+  let state = pass(queue.empty(), "one", shared, 0)
+  let state = pass(state, "two", other, 1)
+
+  // A third build reuses the older proof, which makes it the newest.
+  let assert Ok(#(state, _)) =
+    queue.admit(state, "three", "repo", "s", "check", queue.Build, [shared])
+  let assert #(state, None) = queue.claim(state, "w", "pool", 2)
+  let state = queue.retain(state, queue.Retention(10, 1))
+  let assert [kept] = state.cache
+  assert queue.proof_key(kept.proof).recipe == "shared"
+}
+
+pub fn a_retried_admission_may_order_its_tasks_differently_test() {
+  let a = task("s", "a", [])
+  let b = task("s", "b", [])
+  let assert Ok(#(state, _)) =
+    queue.admit(queue.empty(), "one", "repo", "s", "check", queue.Build, [a, b])
+
+  // Scheduling hints can change between the two admissions.
+  let assert Ok(#(again, _)) =
+    queue.admit(state, "one", "repo", "s", "check", queue.Build, [b, a])
+  assert again == state
+}

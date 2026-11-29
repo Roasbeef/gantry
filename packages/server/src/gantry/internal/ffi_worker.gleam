@@ -1,5 +1,8 @@
 //// The worker adapter exposes the bounded Docker runner and tar
 //// metadata. Decisions about work and result publication stay in Gleam.
+//// The controller's suite planner also reads a Git archive into memory
+//// through `regular_files`, since `erl_tar` already resolves the pax
+//// headers Git writes for long paths and no Gleam binding reads tar.
 
 import envoy
 import gantry/internal/ffi_host
@@ -55,6 +58,18 @@ pub fn docker(
 /// ```
 @external(erlang, "gantry_worker_ffi", "entries")
 pub fn entries(path: String) -> Result(List(Entry), String)
+
+/// Read every regular file of a tar archive held in memory, by path.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // ffi_worker.regular_files(tar_bytes)
+/// ```
+@external(erlang, "gantry_worker_ffi", "regular_files")
+pub fn regular_files(
+  archive: BitArray,
+) -> Result(List(#(String, BitArray)), String)
 
 /// Add a directory and everything under it to an open archive, naming it
 /// `name` inside the archive. Empty directories are kept.
