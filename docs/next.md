@@ -7,7 +7,7 @@ not appended to. [Tour of the code](guide/tour.md) ·
 [Status](architecture/runtime.md#status)
 
 **This pass (2026-11-29, second).** Branch `ci-on-demand`, stacked
-on `smart-test-diffing` (PR #28) at `cc63121`, makes the
+on `smart-test-diffing` (PR #31) at `b36399d`, makes the
 controller a repository's CI ([#26](https://github.com/Roasbeef/gantry/issues/26),
 [below](#gantry-as-a-repositorys-ci),
 [ADR 006](adr/006-ci-polls-and-posts-statuses-on-demand.md)). At its head
