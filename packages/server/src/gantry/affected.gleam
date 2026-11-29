@@ -120,10 +120,17 @@ fn side(
   use planned <- result.map(prepare.plan(run, commit, snap, manifest, target))
   let pairs =
     list.map(planned.actions, fn(action) {
+      // An action that stages Git metadata keys on its commit as well.
+      let commit = case action.git {
+        graph.Shallow -> "\ncommit " <> commit
+        graph.NoGit -> ""
+      }
+
       let named =
         prepare.identity(snap, action.inputs)
         |> list.map(fn(pair) { pair.1 <> "\t" <> pair.0 })
         |> string.join("\n")
+        |> string.append(commit)
       #(action, blobs.digest(<<named:utf8>>))
     })
   #(planned, snap, pairs)
@@ -143,5 +150,11 @@ fn explain(
     prepare.selected(snap, action.inputs)
     |> list.map(fn(entry) { #(entry.path, entry.mode <> " " <> entry.oid) })
   }
-  affected.changed_paths(files(base, old), files(head, new))
+  let paths = affected.changed_paths(files(base, old), files(head, new))
+
+  // The staged `.git` is the commit itself, which differs between any two.
+  case new.git {
+    graph.Shallow -> list.append(paths, [".git"])
+    graph.NoGit -> paths
+  }
 }

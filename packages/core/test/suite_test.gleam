@@ -127,7 +127,7 @@ pub fn go_suite_under_a_subdirectory_test() {
       #("other.go", "package other\n"),
     ])
   let assert Ok(plan) = go_suite.plan(repo, "svc")
-  assert list.map(units(plan), fn(u) { #(u.id, go_suite.argument(u.id)) })
+  assert list.map(units(plan), fn(u) { #(u.id, u.argument) })
     == [#("_root", "."), #("lib", "./lib")]
 }
 
@@ -377,4 +377,38 @@ pub fn resolve_test() {
   assert tree.resolve("packages/server", "../core") == Ok("packages/core")
   assert tree.resolve("a", "./b/../c") == Ok("a/c")
   assert tree.resolve(".", "../x") == Error(Nil)
+}
+
+pub fn go_dotted_directory_keeps_its_argument_test() {
+  let repo =
+    files([
+      #("go.mod", "module m\n"),
+      #("api/v1.2/v_test.go", "package v\n"),
+      #("api/v1/x.go", "package v1\n"),
+    ])
+  let assert Ok(plan) = go_suite.plan(repo, ".")
+  assert list.map(units(plan), fn(u) { #(u.id, u.argument) })
+    == [#("api.v1.2", "./api/v1.2")]
+}
+
+pub fn gleam_generator_module_is_a_unit_test() {
+  let repo =
+    files([
+      #("gleam.toml", "name = \"app\"\n"),
+      #("test/app_test.gleam", "pub fn main() { Nil }\n"),
+      #("test/slow_test.gleam", "pub fn big_test_() { Nil }\n"),
+    ])
+  let assert Ok(plan) = gleam_plan(repo, ".")
+  assert list.map(units(plan), fn(u) { u.id }) == ["slow_test"]
+}
+
+pub fn gleam_tests_it_cannot_recognise_widen_rather_than_vanish_test() {
+  let repo =
+    files([
+      #("gleam.toml", "name = \"app\"\n"),
+      #("test/app_test.gleam", "pub fn main() { Nil }\n"),
+      #("test/odd.gleam", "pub fn\n  weird_test() { Nil }\n"),
+    ])
+  assert gleam_plan(repo, ".")
+    == Ok(tree.Widened("no test function found in the test modules"))
 }

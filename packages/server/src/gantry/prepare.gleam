@@ -358,10 +358,7 @@ fn tasks(
     )),
   )
   use Nil <- result.try(
-    simplifile.write(
-      s.dir <> "/info/attributes",
-      "* -export-ignore -export-subst -text -crlf !eol -ident !filter !working-tree-encoding\n",
-    )
+    simplifile.write(s.dir <> "/info/attributes", git.raw_projection)
     |> result.replace_error(fault.Unavailable(
       "cannot protect raw Git projection",
     )),

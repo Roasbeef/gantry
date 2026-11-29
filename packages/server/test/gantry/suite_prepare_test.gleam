@@ -186,3 +186,18 @@ pub fn a_cold_build_shares_no_recipe_with_a_shared_one_test() {
     == list.map(cold_tasks, fn(t) { t.source })
   assert list.all(cold_recipes, fn(r) { !list.contains(warm, r) })
 }
+
+pub fn export_ignore_in_the_repository_cannot_hide_tests_test() {
+  let r = support.remote()
+  let head =
+    commit(r, [
+      #(".gitattributes", "/app/test export-ignore\n/util export-ignore\n"),
+      ..fixture()
+    ])
+  let staged = tasks(r, head, "check")
+
+  // The planner reads the files the archive stages, attributes and all, so
+  // a fresh mirror plans the same units an earlier one would.
+  assert list.contains(dict.keys(staged), "gleam.one_test")
+  assert list.contains(dict.keys(staged), "go.util")
+}

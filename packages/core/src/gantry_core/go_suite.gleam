@@ -136,6 +136,7 @@ fn units(
     )
     Unit(
       unit_id(root, package.dir),
+      argument(root, package.dir),
       tree.compact(tree, list.append(shared, inputs)),
     )
   })
@@ -153,19 +154,21 @@ fn unit_id(root: String, dir: String) -> String {
   }
 }
 
-/// The argument that names a unit's package to `go test`, relative to the
-/// suite root.
+/// The argument that names a package to `go test`, relative to the suite
+/// root. It is built from the directory itself, since a directory name may
+/// hold a `.` that the unit's identifier cannot tell from a `/`.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// assert go_suite.argument("pkg.a") == "./pkg/a"
-/// assert go_suite.argument("_root") == "."
+/// assert go_suite.argument("svc", "svc/api/v1.2") == "./api/v1.2"
+/// assert go_suite.argument("svc", "svc") == "."
 /// ```
-pub fn argument(id: String) -> String {
-  case id {
-    "_root" -> "."
-    _ -> "./" <> string.replace(id, ".", "/")
+pub fn argument(root: String, dir: String) -> String {
+  case dir == root, root {
+    True, _ -> "."
+    False, "." -> "./" <> dir
+    False, _ -> "./" <> string.drop_start(dir, string.length(root) + 1)
   }
 }
 

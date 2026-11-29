@@ -184,6 +184,19 @@ fn units(
   let ordered =
     dict.to_list(table)
     |> list.sort(fn(a, b) { string.compare({ a.1 }.path, { b.1 }.path) })
+  let others =
+    dict.to_list(table)
+    |> list.any(fn(pair) {
+      string.starts_with({ pair.1 }.path, tests) && pair.0 != entry
+    })
+
+  // A test directory with modules but no test the planner recognises may
+  // hold tests in a form it cannot read, so the suite runs whole rather
+  // than selecting nothing.
+  use <- bool.guard(
+    tested == [] && others,
+    Error("no test function found in the test modules"),
+  )
   list.try_map(tested, fn(name) {
     let seen = reach(table, [name, entry], set.new())
     let files = list.filter(ordered, fn(pair) { set.contains(seen, pair.0) })
@@ -212,7 +225,7 @@ fn units(
     // A path Gantry cannot stage widens the suite.
     case refused {
       Ok(path) -> Error("cannot stage Gleam path " <> path)
-      Error(Nil) -> Ok(Unit(string.replace(name, "/", "."), inputs))
+      Error(Nil) -> Ok(Unit(string.replace(name, "/", "."), name, inputs))
     }
   })
 }
@@ -339,13 +352,15 @@ pub fn index(tree: Tree) -> Index {
   |> Index(unstageable(tree))
 }
 
-/// Whether a module defines a public function whose name ends in `_test`,
-/// the functions gleeunit runs. `gleam format` starts every top-level
+/// Whether a module defines a public function whose name ends in `_test`
+/// or `_test_`, the tests and test generators gleeunit runs through EUnit. `gleam format` starts every top-level
 /// definition at the first column, so only a line that begins with `pub fn`
 /// is read.
 fn defines_test(text: String) -> Bool {
   lines_after("\n" <> text, "\npub fn ", [])
-  |> list.any(string.ends_with(_, "_test"))
+  |> list.any(fn(name) {
+    string.ends_with(name, "_test") || string.ends_with(name, "_test_")
+  })
 }
 
 /// Index every module of every package by name, each package reading its

@@ -159,16 +159,10 @@ fn widen(suite: Suite, reason: String) -> Expansion {
 fn unit_action(suite: Suite, unit: tree.Unit) -> Action {
   let template = suite.template
 
-  // The argument names the unit to its tool.
-  let argument = case suite.language {
-    graph.Go -> go_suite.argument(unit.id)
-    graph.Gleam -> string.replace(unit.id, ".", "/")
-  }
-
   Action(
     ..template,
     name: suite.name <> "." <> unit.id,
-    argv: list.map(template.argv, string.replace(_, "{unit}", argument)),
+    argv: list.map(template.argv, string.replace(_, "{unit}", unit.argument)),
     inputs: case template.inputs {
       [] -> unit.inputs
       shared -> tree.minimal(list.append(unit.inputs, shared))

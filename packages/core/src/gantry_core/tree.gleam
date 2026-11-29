@@ -28,10 +28,11 @@ pub opaque type Tree {
   )
 }
 
-/// One test unit a planner found: its stable identifier and the paths that
-/// must be staged for it to build and run. An identifier never contains `/`.
+/// One test unit a planner found: its stable identifier, the argument that
+/// names it to its tool, and the paths that must be staged for it to build
+/// and run. An identifier never contains `/`.
 pub type Unit {
-  Unit(id: String, inputs: List(String))
+  Unit(id: String, argument: String, inputs: List(String))
 }
 
 /// What a planner decided for a suite.

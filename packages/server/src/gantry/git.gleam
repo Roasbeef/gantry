@@ -26,6 +26,7 @@
 //// `preserve` writes a candidate bundle under a random name in shared
 //// storage, flushes it with `sync`, and renames it into place.
 
+import envoy
 import gantry/blobs
 import gantry/config
 import gantry/fault.{type Fault}
@@ -609,6 +610,13 @@ pub fn listing(run: Runner, revision: String) -> Result(List(Entry), Fault) {
   |> Ok
 }
 
+/// The attributes every projection of a revision uses. Git gives
+/// `info/attributes` the highest priority, so these fix export and checkout
+/// conversions and a repository's own `.gitattributes` cannot omit or
+/// rewrite an input.
+pub const raw_projection =
+  "* -export-ignore -export-subst -text -crlf !eol -ident !filter !working-tree-encoding\n"
+
 /// The mode Git gives a directory.
 pub const directory = "040000"
 
@@ -628,21 +636,56 @@ pub fn contents(
   paths: List(String),
 ) -> Result(List(#(String, String)), Fault) {
   use <- bool.guard(paths == [], Ok([]))
-
-  // Literal pathspecs keep a file name such as `a*b` from matching others.
-  use bytes <- result.try(run(
-    list.append(
-      [
-        "--literal-pathspecs",
-        "archive",
-        "--format=tar",
-        revision <> "^{tree}",
-        "--",
-      ],
-      paths,
-    ),
-    chunks.input_limit,
+  use common <- result.try(run(
+    ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    4096,
   ))
+  use common <- result.try(
+    bit_array.to_string(common)
+    |> result.replace_error(fault.Unavailable("unreadable Git directory")),
+  )
+  let tmp = envoy.get("TMPDIR") |> result.unwrap("/tmp")
+  let view = tmp <> "/gantry-plan-" <> blobs.unique_suffix() <> ".git"
+
+  // A repository's own attributes can drop paths from `git archive` or
+  // rewrite them. The planner reads through a throwaway bare repository
+  // that borrows the objects and fixes the attributes, so a planned file is
+  // read exactly as the archive that stages it, in a mirror or a checkout.
+  let read = {
+    use _ <- result.try(run(
+      ["init", "--bare", "--quiet", "--template=", view],
+      4096,
+    ))
+    use Nil <- result.try(
+      simplifile.write(
+        string.trim(common) <> "/objects\n",
+        to: view <> "/objects/info/alternates",
+      )
+      |> result.try(fn(_) { simplifile.create_directory_all(view <> "/info") })
+      |> result.try(fn(_) {
+        simplifile.write(raw_projection, to: view <> "/info/attributes")
+      })
+      |> result.replace_error(fault.Unavailable("cannot prepare planning view")),
+    )
+
+    // Literal pathspecs keep a file name such as `a*b` from matching others.
+    run(
+      list.append(
+        [
+          "--git-dir=" <> view,
+          "--literal-pathspecs",
+          "archive",
+          "--format=tar",
+          revision <> "^{tree}",
+          "--",
+        ],
+        paths,
+      ),
+      chunks.input_limit,
+    )
+  }
+  let _ = simplifile.delete(view)
+  use bytes <- result.try(read)
   use members <- result.map(
     ffi_worker.regular_files(bytes) |> result.map_error(fault.Unavailable),
   )
