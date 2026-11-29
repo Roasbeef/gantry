@@ -144,3 +144,26 @@ pub fn a_widened_suite_runs_its_whole_root_test() {
   assert all.action.argv == ["go", "test", "./..."]
   assert all.action.inputs == ["."]
 }
+
+pub fn an_unchanged_unit_reuses_its_archive_and_survives_a_lost_one_test() {
+  let r = support.remote()
+  let first = commit(r, fixture())
+  let second = commit(r, [#("util/util.go", "package util\n\nfunc B() {}\n")])
+  let before = tasks(r, first, "check")
+  let assert Ok(cli) = dict.get(before, "go.cli")
+
+  // Losing the stored archive turns the note into a miss, and the archive
+  // is rebuilt with the same bytes.
+  let #(cfg, _) =
+    support.config_for(r, "owner/project", queue.Retention(200, 1000))
+  let assert Ok(Nil) =
+    simplifile.delete(
+      cfg.blobs <> "/objects/" <> queue.input_digest(cli.source),
+    )
+  let after = tasks(r, second, "check")
+  let assert Ok(cli_after) = dict.get(after, "go.cli")
+  assert cli_after.source == cli.source
+  assert cli_after.recipe == cli.recipe
+  let assert Ok(notes) = simplifile.read_directory(cfg.blobs <> "/inputs")
+  assert list.length(notes) >= 6
+}

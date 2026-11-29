@@ -59,15 +59,17 @@ pub fn docker(
 @external(erlang, "gantry_worker_ffi", "entries")
 pub fn entries(path: String) -> Result(List(Entry), String)
 
-/// Read every regular file of a tar archive into memory, by path.
+/// Read every regular file of a tar archive held in memory, by path.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// // ffi_worker.regular_files("/data/mirrors/o/p.git/gantry-x-plan.tar")
+/// // ffi_worker.regular_files(tar_bytes)
 /// ```
 @external(erlang, "gantry_worker_ffi", "regular_files")
-pub fn regular_files(path: String) -> Result(List(#(String, BitArray)), String)
+pub fn regular_files(
+  archive: BitArray,
+) -> Result(List(#(String, BitArray)), String)
 
 /// Add a directory and everything under it to an open archive, naming it
 /// `name` inside the archive. Empty directories are kept.

@@ -21,11 +21,11 @@ members([{Path, Type, _, _, _, _, _} | Rest], Acc)
     end;
 members(_, _) -> {error, <<"unsupported entry in source archive">>}.
 
-%% Read every regular file of an archive into memory. erl_tar resolves the
+%% Read every regular file of an archive held in memory. erl_tar resolves the
 %% pax headers Git writes for long names, which a hand-written reader would
 %% have to reimplement.
-regular_files(Path) ->
-    try erl_tar:extract(unicode:characters_to_list(Path), [memory]) of
+regular_files(Bytes) ->
+    try erl_tar:extract({binary, Bytes}, [memory]) of
         {ok, Files} -> named(Files, []);
         {error, _} -> {error, <<"invalid Git planning archive">>}
     catch

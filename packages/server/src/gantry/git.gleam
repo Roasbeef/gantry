@@ -8,8 +8,9 @@
 //// `session` takes the repository's lock, creates the mirror on first use
 //// with `open`, and runs the caller's work against it. `fetch` resolves a
 //// ref or object to a commit, `command` and `ancestor` read it, and
-//// `preserve` publishes a candidate bundle. `files` lists a revision's
-//// files and `read_files` reads the few a suite planner needs. The lock is a node-local OTP
+//// `preserve` publishes a candidate bundle. `listing` lists a revision's
+//// files with their blob IDs and `contents` reads the few a suite planner
+//// needs, through a `Runner` over the mirror or, for the CLI, a checkout. The lock is a node-local OTP
 //// global lock keyed by repository name. It serializes the shared state
 //// that concurrent Git processes would corrupt: `FETCH_HEAD`, the
 //// `refs/heads/candidate` name, the attributes file and the archive scratch
@@ -517,18 +518,63 @@ pub fn shallow_metadata(s: Session, commit: String) -> Result(BitArray, Fault) {
 /// bytes per file, so the bound admits about a million files.
 pub const listing_limit = 67_108_864
 
-/// Every file a revision tracks, as repository-relative paths. Submodule
-/// entries are left out, since `git archive` stages nothing for them.
+/// Run Git with structured arguments and return at most `limit` bytes of
+/// its standard output, or a fault for a failed, clipped, or late command.
+pub type Runner =
+  fn(List(String), Int) -> Result(BitArray, Fault)
+
+/// One file a revision tracks: its path, its mode (which `git archive`
+/// carries as the executable bit or a symlink), and its blob ID.
+pub type Entry {
+  Entry(path: String, mode: String, oid: String)
+}
+
+/// A runner over this session's mirror.
 ///
 /// ## Examples
 ///
 /// ```gleam
-/// // git.files(s, commit)
-/// // -> Ok(["go.mod", "pkg/a/a.go"])
+/// // git.listing(git.mirror_runner(s), commit)
 /// ```
-pub fn files(s: Session, revision: String) -> Result(List(String), Fault) {
-  use bytes <- result.try(output(
-    s,
+pub fn mirror_runner(s: Session) -> Runner {
+  let dir = s.dir
+  let env = s.env
+  fn(args, limit) {
+    let reply = capture(["-C", dir, ..args], env, limit)
+
+    // A timeout can leave lock files that would fail every later call.
+    case reply {
+      Error(fault.Unavailable("Git did not return" <> _)) -> clear_locks(dir)
+      Ok(_) | Error(_) -> Nil
+    }
+
+    reply
+  }
+}
+
+/// A runner over a working checkout, for the CLI. It inherits the user's
+/// Git configuration and environment.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // git.listing(git.checkout_runner("."), "HEAD")
+/// ```
+pub fn checkout_runner(directory: String) -> Runner {
+  fn(args, limit) { capture(["-C", directory, ..args], [], limit) }
+}
+
+/// Every file a revision tracks. Submodule entries are left out, since
+/// `git archive` stages nothing for them.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // git.listing(run, commit)
+/// // -> Ok([Entry("go.mod", "100644", "4b825dc…")])
+/// ```
+pub fn listing(run: Runner, revision: String) -> Result(List(Entry), Fault) {
+  use bytes <- result.try(run(
     ["ls-tree", "-r", "-z", "--full-tree", revision <> "^{tree}"],
     listing_limit,
   ))
@@ -538,15 +584,13 @@ pub fn files(s: Session, revision: String) -> Result(List(String), Fault) {
       "revision has a path that is not UTF-8",
     )),
   )
-
-  // Each record is `<mode> <type> <oid>\t<path>`, and only blobs are files.
   string.split(text, "\u{0000}")
   |> list.filter_map(fn(record) {
     use #(meta, path) <- result.try(string.split_once(record, "\t"))
 
-    // Only a blob record is a file.
+    // Each record is `<mode> <type> <oid>`, and only a blob is a file.
     case string.split(meta, " ") {
-      [_, "blob", _] -> Ok(path)
+      [mode, "blob", oid] -> Ok(Entry(path, mode, oid))
       _ -> Error(Nil)
     }
   })
@@ -560,46 +604,33 @@ pub fn files(s: Session, revision: String) -> Result(List(String), Fault) {
 /// ## Examples
 ///
 /// ```gleam
-/// // git.read_files(s, commit, ["go.mod"])
+/// // git.contents(run, commit, ["go.mod"])
 /// // -> Ok([#("go.mod", "module m\n")])
 /// ```
-pub fn read_files(
-  s: Session,
+pub fn contents(
+  run: Runner,
   revision: String,
   paths: List(String),
 ) -> Result(List(#(String, String)), Fault) {
   use <- bool.guard(paths == [], Ok([]))
-  let path = scratch(s, "plan.tar")
 
   // Literal pathspecs keep a file name such as `a*b` from matching others.
-  let read = {
-    use _ <- result.try(command(
-      s,
-      list.append(
-        [
-          "--literal-pathspecs",
-          "archive",
-          "--format=tar",
-          "--output",
-          path,
-          revision <> "^{tree}",
-          "--",
-        ],
-        paths,
-      ),
-    ))
-    use info <- result.try(
-      simplifile.file_info(path)
-      |> result.replace_error(fault.Unavailable("cannot inspect Git archive")),
-    )
-    use <- bool.guard(
-      info.size > chunks.input_limit,
-      Error(fault.Invalid("planning archive exceeds the input limit")),
-    )
-    ffi_worker.regular_files(path) |> result.map_error(fault.Unavailable)
-  }
-  let _ = simplifile.delete_file(path)
-  use members <- result.map(read)
+  use bytes <- result.try(run(
+    list.append(
+      [
+        "--literal-pathspecs",
+        "archive",
+        "--format=tar",
+        revision <> "^{tree}",
+        "--",
+      ],
+      paths,
+    ),
+    chunks.input_limit,
+  ))
+  use members <- result.map(
+    ffi_worker.regular_files(bytes) |> result.map_error(fault.Unavailable),
+  )
   list.filter_map(members, fn(member) {
     let #(name, bytes) = member
     bit_array.to_string(bytes) |> result.map(fn(text) { #(name, text) })
@@ -609,16 +640,16 @@ pub fn read_files(
 /// Run Git and keep its standard output as bytes, up to `limit`. Output
 /// past the limit is a refusal, since a clipped listing would plan from a
 /// partial tree.
-fn output(
-  s: Session,
+fn capture(
   args: List(String),
+  env: List(#(String, String)),
   limit: Int,
 ) -> Result(BitArray, Fault) {
   use reply <- result.try(
     ffi_host.capture(
       "git",
-      list.append(["-C", s.dir], args),
-      ffi_host.Inherit(s.env),
+      args,
+      ffi_host.Inherit(env),
       ffi_host.Stdout,
       limit + 1,
       120_000,
@@ -632,9 +663,7 @@ fn output(
     ffi_host.Exited(0), ffi_host.Clipped ->
       Error(fault.Invalid("Git output exceeds the planning limit"))
     ffi_host.Exited(_), _ -> Error(fault.Unavailable("Git operation failed"))
-    ffi_host.TimedOut, _ -> {
-      clear_locks(s.dir)
+    ffi_host.TimedOut, _ ->
       Error(fault.Unavailable("Git did not return after its wall deadline"))
-    }
   }
 }

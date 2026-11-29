@@ -288,3 +288,18 @@ pub fn minimal(paths: List(String)) -> List(String) {
       |> list.sort(string.compare)
   }
 }
+
+/// Whether staging `inputs` stages a file. `"."` stages every file, and a
+/// directory stages everything below it.
+///
+/// ## Examples
+///
+/// ```gleam
+/// assert tree.covers(["pkg/a"], "pkg/a/a.go")
+/// assert !tree.covers(["pkg/a"], "pkg/ab/b.go")
+/// ```
+pub fn covers(inputs: List(String), path: String) -> Bool {
+  list.any(inputs, fn(input) {
+    input == "." || path == input || string.starts_with(path, input <> "/")
+  })
+}

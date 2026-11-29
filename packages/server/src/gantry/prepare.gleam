@@ -286,6 +286,9 @@ fn tasks(
   id: String,
   adhoc: Option(graph.Action),
 ) -> Result(List(queue.Task), Fault) {
+  // One listing of the revision serves suite planning and every archive.
+  use entries <- result.try(git.listing(git.mirror_runner(s), revision))
+
   // An ad hoc result has a private cache scope. Declared targets share a
   // scope. The request rules have already closed an ad hoc action over the
   // staging rules and rejected its graph edges.
@@ -313,8 +316,23 @@ fn tasks(
         read
         |> result.replace_error(fault.Internal("cannot read build manifest")),
       )
-      use actions <- result.map(select(s, revision, manifest, target))
-      #(actions, "declared")
+      use planned <- result.map(plan(
+        git.mirror_runner(s),
+        revision,
+        entries,
+        manifest,
+        target,
+      ))
+
+      // A widened suite still runs every test, and the log says why it
+      // could not be split.
+      list.each(planned.widened, fn(pair) {
+        logging.log(
+          logging.Notice,
+          "suite " <> pair.0 <> " runs as one action: " <> pair.1,
+        )
+      })
+      #(planned.actions, "declared")
     }
   })
 
@@ -350,8 +368,7 @@ fn tasks(
   )
 
   list.try_map(actions, fn(action) {
-    use bytes <- result.try(archive(s, revision, action.inputs))
-    use source <- result.try(blobs.put_input(cfg.blobs, bytes))
+    use source <- result.try(source(cfg, s, revision, entries, action.inputs))
 
     // Only an action that declared metadata receives the archive.
     let git_input = case action.git {
@@ -383,16 +400,30 @@ fn tasks(
   })
 }
 
+/// A declared target's actions once its suites are expanded, and the
+/// suites that could not be split, each with the planner's reason.
+pub type Planned {
+  Planned(actions: List(graph.Action), widened: List(#(String, String)))
+}
+
 /// Select a declared target's actions, expanding the suites it reaches
-/// against the revision's tree. The manifest comes from the trusted base and
-/// the tree from the revision under test, as for every other input. A target
-/// that reaches no suite reads no tree.
-fn select(
-  s: git.Session,
+/// against the revision's tree. In a run the manifest comes from the trusted
+/// base and the tree from the revision under test, as for every other
+/// input. A target that reaches no suite reads no file contents. The CLI's
+/// `affected` command plans through the same function over a checkout.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // prepare.plan(git.mirror_runner(s), commit, entries, manifest, "check")
+/// ```
+pub fn plan(
+  run: git.Runner,
   revision: String,
+  entries: List(git.Entry),
   manifest: String,
   target: String,
-) -> Result(List(graph.Action), Fault) {
+) -> Result(Planned, Fault) {
   use parsed <- result.try(
     graph.parse(manifest) |> result.map_error(fault.Invalid),
   )
@@ -400,48 +431,78 @@ fn select(
     graph.target_suites(parsed, target) |> result.map_error(fault.Invalid),
   )
 
-  // A target that reaches no suite needs no tree.
+  // A target that reaches no suite needs no file contents.
   use expansions <- result.try(case suites {
-    [] -> Ok(dict.new())
-    _ -> expand(s, revision, suites)
+    [] -> Ok([])
+    _ -> expand(run, revision, entries, suites)
   })
 
-  graph.select(parsed, target, expansions) |> result.map_error(fault.Invalid)
+  let table = list.map(expansions, fn(e) { #(e.0, { e.1 }.actions) })
+  use actions <- result.map(
+    graph.select(parsed, target, dict.from_list(table))
+    |> result.map_error(fault.Invalid),
+  )
+  let widened =
+    list.filter_map(expansions, fn(e) {
+      result.map({ e.1 }.widened, fn(reason) { #(e.0, reason) })
+    })
+  Planned(actions, widened)
 }
 
 /// Plan each suite against the revision's files. Only the files a suite's
-/// planner reads are fetched from the mirror.
+/// planner reads are fetched.
 fn expand(
-  s: git.Session,
+  run: git.Runner,
   revision: String,
+  entries: List(git.Entry),
   suites: List(graph.Suite),
-) -> Result(dict.Dict(String, List(graph.Action)), Fault) {
-  use paths <- result.try(git.files(s, revision))
-  use read <- result.try(git.read_files(
-    s,
+) -> Result(List(#(String, suite.Expansion)), Fault) {
+  let paths = list.map(entries, fn(entry) { entry.path })
+  use read <- result.try(git.contents(
+    run,
     revision,
     list.filter(paths, suite.wants(suites, _)),
   ))
   let view = tree.new(paths, dict.from_list(read))
   list.try_map(suites, fn(entry) {
-    use expansion <- result.map(
-      suite.expand(entry, view) |> result.map_error(fault.Invalid),
-    )
-
-    // A widened suite still runs every test, and the log says why it could
-    // not be split.
-    case expansion.widened {
-      Ok(reason) ->
-        logging.log(
-          logging.Notice,
-          "suite " <> entry.name <> " runs as one action: " <> reason,
-        )
-      Error(Nil) -> Nil
-    }
-
-    #(entry.name, expansion.actions)
+    suite.expand(entry, view)
+    |> result.map(fn(expansion) { #(entry.name, expansion) })
+    |> result.map_error(fault.Invalid)
   })
-  |> result.map(dict.from_list)
+}
+
+/// The stored archive of an action's declared inputs. `git archive` writes
+/// the same bytes for the same paths, modes, and blobs, so the archive is
+/// remembered under a digest of exactly those and the pathspecs that chose
+/// them, and a later revision whose files under the inputs are unchanged
+/// reuses it without running Git. Units of a suite mostly see unchanged
+/// inputs, which is what makes one action per unit cheap to prepare.
+fn source(
+  cfg: config.Config,
+  s: git.Session,
+  revision: String,
+  entries: List(git.Entry),
+  inputs: List(String),
+) -> Result(queue.Input, Fault) {
+  let selected =
+    list.filter(entries, fn(entry) { tree.covers(inputs, entry.path) })
+  let key =
+    list.map(selected, fn(e) { e.mode <> " " <> e.oid <> "\t" <> e.path })
+    |> list.prepend(string.join(inputs, "\u{0000}"))
+    |> list.prepend("gantry-input-v1")
+    |> string.join("\u{0000}")
+    |> fn(text) { blobs.digest(<<text:utf8>>) }
+
+  // A remembered archive whose object is still stored is the archive.
+  case blobs.recall_input(cfg.blobs, key) {
+    Ok(input) -> Ok(input)
+    Error(Nil) -> {
+      use bytes <- result.try(archive(s, revision, inputs))
+      use input <- result.try(blobs.put_input(cfg.blobs, bytes))
+      let _ = blobs.remember_input(cfg.blobs, key, input)
+      Ok(input)
+    }
+  }
 }
 
 /// The tar bytes of an action's declared inputs at a revision.
