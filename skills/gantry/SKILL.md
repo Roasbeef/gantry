@@ -63,6 +63,12 @@ In a source checkout, run `scripts/gantry skill`.
    for builds. Use `gantry plan` to resolve the action graph and
    `gantry run` to queue it. Supply an ad hoc action only when the task calls
    for it. Ad hoc builds have run-local scope.
+   Run `gantry affected TARGET BASE [HEAD]` in a checkout to see which of a
+   target's actions, including each test unit of a suite, an edit makes run
+   again, and why. It needs no controller.
+   Run `gantry affected TARGET BASE [HEAD]` in a checkout to see which of a
+   target's actions, including each test unit of a suite, an edit makes run
+   again, and why. It needs no controller.
 4. Use `--json -` to pass a full request object over stdin.
    Preview a run or submit using `--dry-run`. A preview performs local
    checks without credentials or a network call. A live submit can advance

@@ -4,6 +4,8 @@
 
 import gantry/cli
 import gantry/cli/failure
+import gantry/git
+import gantry/support
 import gantry_core/graph
 import gantry_core/protocol
 import gantry_core/queue
@@ -503,6 +505,7 @@ type Fake {
     stdin: Result(BitArray, Nil),
     online: Online,
     sequence: List(String),
+    checkout: String,
   )
 }
 
@@ -530,11 +533,11 @@ type Event {
 }
 
 fn offline() -> Fake {
-  Fake([], [], Error(Nil), Offline, [])
+  Fake([], [], Error(Nil), Offline, [], ".")
 }
 
 fn live() -> Fake {
-  Fake([#("GANTRY_TOKEN", "fixture-token")], [], Error(Nil), Online, [])
+  Fake([#("GANTRY_TOKEN", "fixture-token")], [], Error(Nil), Online, [], ".")
 }
 
 fn invoke(fake: Fake, arguments: List(String)) -> Outcome {
@@ -570,6 +573,7 @@ fn invoke(fake: Fake, arguments: List(String)) -> Outcome {
         }
       },
       release: fn() { Error(Nil) },
+      git: git.checkout_runner(fake.checkout),
     )
   let code = cli.run(host, arguments)
   let events = drain(events, [])
@@ -788,4 +792,46 @@ fn advance(counter: Subject(CounterMessage), by: Int) -> Nil {
 
 fn read(counter: Subject(CounterMessage)) -> Int {
   process.call(counter, 1000, Read)
+}
+
+pub fn affected_reports_the_units_an_edit_makes_run_test() {
+  let r = support.remote()
+  let manifest =
+    "{\"actions\": [], \"suites\": [{\"name\": \"go\", \"language\": \"go\",
+      \"argv\": [\"go\", \"test\", \"{unit}\"]}], \"targets\": {\"check\": [\"go\"]}}"
+  let assert Ok(Nil) = simplifile.create_directory_all(r.work <> "/a")
+  let assert Ok(Nil) = simplifile.create_directory_all(r.work <> "/b")
+  let assert Ok(Nil) = simplifile.write(r.work <> "/gantry.json", manifest)
+  let assert Ok(Nil) = simplifile.write(r.work <> "/go.mod", "module m\n")
+  let assert Ok(Nil) =
+    simplifile.write(r.work <> "/a/a_test.go", "package a\nimport \"m/b\"\n")
+  let assert Ok(Nil) = simplifile.write(r.work <> "/b/b_test.go", "package b\n")
+  support.git(r.work, ["add", "."])
+  support.git(r.work, ["commit", "-q", "-m", "suite"])
+  let base = support.git(r.work, ["rev-parse", "HEAD"])
+  let _ = support.commit_file(r.work, "a/a_test.go", "package a\n")
+
+  let outcome =
+    invoke(Fake(..offline(), checkout: r.work), ["affected", "check", base])
+  assert outcome.code == 0
+  assert field(outcome.stdout, ["actions"], decode.int) == Ok(2)
+  assert field(outcome.stdout, ["affected"], decode.int) == Ok(1)
+  let assert Ok(verdicts) =
+    field(
+      outcome.stdout,
+      ["verdicts"],
+      decode.list({
+        use name <- decode.field("name", decode.string)
+        use hit <- decode.field("affected", decode.bool)
+        decode.success(#(name, hit))
+      }),
+    )
+  assert verdicts == [#("go.a", True), #("go.b", False)]
+}
+
+pub fn affected_rejects_an_unknown_revision_test() {
+  let r = support.remote()
+  let outcome =
+    invoke(Fake(..offline(), checkout: r.work), ["affected", "check", "nope"])
+  assert outcome.code == 2
 }

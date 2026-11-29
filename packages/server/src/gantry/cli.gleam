@@ -9,7 +9,8 @@
 //// returns the exit code. `run` reads the words with `parse_options`, then
 //// `dispatch` applies the checks in a fixed order: `version`, the command
 //// name through `parse_command`, `help`, the output format, the offline
-//// commands in `offline` (describe and skill), the `projection` paths, then
+//// commands in `offline` (describe, skill, and affected, which reads the
+//// local checkout through `gantry/affected`), the `projection` paths, then
 //// `online`. That routes to `onboarding`, to `admit` for plan, run, and
 //// submit, whose body `admission` builds through `gantry_core/request`, or
 //// to `read` for status, watch, and blob. `watch` polls, printing changed
@@ -36,6 +37,7 @@
 
 import argv
 import envoy
+import gantry/affected
 import gantry/blobs
 import gantry/cli/document.{type Document, type Fields}
 import gantry/cli/failure.{
@@ -44,6 +46,8 @@ import gantry/cli/failure.{
 }
 import gantry/cli/onboarding
 import gantry/cli/origin
+import gantry/fault
+import gantry/git
 import gantry/internal/ffi_host
 import gantry_core/protocol
 import gantry_core/queue
@@ -93,6 +97,8 @@ pub type Host {
     /// Locate the release's `bin` directory, which holds the controller
     /// and worker launchers onboarding starts.
     release: fn() -> Result(String, Nil),
+    /// Run Git in the working directory's checkout, for `affected`.
+    git: git.Runner,
   )
 }
 
@@ -116,6 +122,7 @@ pub type Flag {
 
 /// A CLI command.
 type Command {
+  Affected
   Plan
   RunBuild
   Submit
@@ -188,6 +195,7 @@ const poll_milliseconds = 1000
 
 /// Every command, in help order.
 const commands = [
+  Affected,
   Plan,
   RunBuild,
   Submit,
@@ -366,6 +374,7 @@ fn parse_command(name: String) -> Result(Command, Failure) {
 /// The word a user types for a command.
 fn command_name(command: Command) -> String {
   case command {
+    Affected -> "affected"
     Plan -> "plan"
     RunBuild -> "run"
     Submit -> "submit"
@@ -571,6 +580,34 @@ fn offline(
       )
       Ok(host.write(bit_array.from_string(skill)))
     }
+    Affected -> {
+      use <- bool.lazy_guard(!plain, fn() {
+        Error(invalid_input("Use gantry affected TARGET BASE [HEAD]."))
+      })
+
+      // The head defaults to the checkout's current commit.
+      use #(target, base, head) <- result.try(case options.arguments {
+        [target, base] -> Ok(#(target, base, "HEAD"))
+        [target, base, head] -> Ok(#(target, base, head))
+        _ -> Error(invalid_input("Use gantry affected TARGET BASE [HEAD]."))
+      })
+
+      use report <- result.try(
+        affected.report(host.git, target, base, head)
+        |> result.map_error(fn(reason) {
+          case reason {
+            fault.Invalid(detail) | fault.NotFound(detail) ->
+              invalid_input(detail)
+            fault.Unavailable(detail)
+            | fault.Internal(detail)
+            | fault.Unauthorized(detail)
+            | fault.Forbidden(detail)
+            | fault.Conflict(detail) -> failed("git_failed", detail)
+          }
+        }),
+      )
+      Ok(write_line(host, json.to_string(report)))
+    }
     Plan | RunBuild | Submit | Status | Watch | Blob | Init | Local | Worker -> {
       use fields <- result.try(projection(command, options))
       online(host, command, options, fields)
@@ -687,7 +724,7 @@ fn online(
       use base <- result.try(controller_url(host))
       admit(host, command, options, base, fields)
     }
-    Status | Watch | Blob | SkillCommand | Describe -> {
+    Status | Watch | Blob | SkillCommand | Describe | Affected -> {
       use base <- result.try(controller_url(host))
       read(host, command, options, base, fields)
     }
@@ -840,7 +877,8 @@ fn admit(
     | Init
     | Local
     | Worker
-    | Describe -> #("/v1/runs", ["GANTRY_TOKEN"])
+    | Describe
+    | Affected -> #("/v1/runs", ["GANTRY_TOKEN"])
   }
 
   // Count bytes to match the controller's Content-Length limit.
@@ -908,7 +946,8 @@ fn admission(
         | Init
         | Local
         | Worker
-        | Describe ->
+        | Describe
+        | Affected ->
           request.parse_build(text)
           |> result.map(request.encode_build)
           |> result.map_error(rejected)
@@ -1049,7 +1088,8 @@ fn read(
     | Init
     | Local
     | Worker
-    | Describe -> #("id", request.valid_id(id), "/v1/runs/", [
+    | Describe
+    | Affected -> #("id", request.valid_id(id), "/v1/runs/", [
       "GANTRY_TOKEN",
       "GANTRY_SUBMIT_TOKEN",
     ])
@@ -1088,7 +1128,8 @@ fn read(
     | Init
     | Local
     | Worker
-    | Describe -> {
+    | Describe
+    | Affected -> {
       use token <- result.try(credential(host, names))
       use reply <- result.try(exchange(host, http.Get, url, token, None))
       use found <- result.try(response_document(reply))
@@ -1435,6 +1476,7 @@ fn host() -> Host {
     sleep: process.sleep,
     resource: bundled,
     release: fn() { release_root() |> result.map(fn(root) { root <> "/bin" }) },
+    git: git.checkout_runner("."),
   )
 }
 
