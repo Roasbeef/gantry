@@ -12,9 +12,13 @@ a Gleam package's tests as one action per test unit, so an edit reruns only
 the units whose files it touched
 ([below](#running-only-the-tests-an-edit-reaches),
 [ADR 004](adr/004-suites-select-tests-through-the-cache.md)). At its head
-`make check` exits 0 (110 core tests on BEAM and on JavaScript, 203 server
-tests, 33 dashboard tests, lint 0 errors and 38 warnings, the same 38 as
-`main` with this checkout's vendored linter) and
+`make check` exits 0 (117 core tests on BEAM and on JavaScript, 211 server
+tests, 33 dashboard tests, 4 `gantry_pipeline` tests on each target, lint 0
+errors and 41 warnings against `main`'s 38, the three new ones a `Bool`
+on the hints bridge, a `Bool` helper in the pipeline renderer, and a
+catch-all in a test helper),
+`scripts/queue-dst.sh sweep 1 1000 128` reports 0 safety violations and 0
+layout mismatches, and
 `scripts/queue-dst.sh guided 1 64` exits 0. On this host, with the installed
 release and `GANTRY_WORKER_NOFILE=16384` (its hard open-file limit is 20,000,
 below the worker's default of 65,536), `make e2e` exits 0 with 14 checks,
