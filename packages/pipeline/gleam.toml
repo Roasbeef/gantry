@@ -1,0 +1,12 @@
+name = "gantry_pipeline"
+version = "0.1.0"
+description = "Write a Gantry build as typed Gleam and render the gantry.yaml the controller reads."
+gleam = ">= 1.18.0"
+
+[dependencies]
+gantry_core = { path = "../core" }
+gleam_stdlib = ">= 1.0.0 and < 2.0.0"
+gleam_json = ">= 3.0.0 and < 4.0.0"
+
+[dev_dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"

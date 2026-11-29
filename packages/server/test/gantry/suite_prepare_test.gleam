@@ -224,3 +224,19 @@ pub fn caches_are_scoped_only_for_an_allowed_repository_test() {
   // reused by an action that has them.
   assert granted.recipe != refused.recipe
 }
+
+pub fn a_yaml_build_file_prepares_and_two_build_files_are_refused_test() {
+  let r = support.remote()
+  let yaml =
+    "# generated\nactions:\n  - name: vet\n    argv: [\"true\"]\n    inputs: []\ntargets:\n  check: [vet]\n"
+  support.git(r.work, ["rm", "-q", "gantry.json"])
+  let head = commit(r, [#("gantry.yaml", yaml)])
+  assert dict.keys(tasks(r, head, "check")) == ["vet"]
+
+  let both = commit(r, [#("gantry.json", manifest)])
+  let #(cfg, repo) =
+    support.config_for(r, "owner/project", queue.Retention(200, 1000))
+  let assert Ok(build) =
+    request.build("both", "owner/project", both, "check", option.None)
+  let assert Error(_) = prepare.build(cfg, repo, build)
+}

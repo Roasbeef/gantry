@@ -5,6 +5,7 @@ import gantry/config
 import gantry/fault.{type Fault}
 import gantry/git
 import gantry/github
+import gantry/manifest
 import gantry_core/chunks
 import gantry_core/graph
 import gantry_core/queue
@@ -307,27 +308,7 @@ fn tasks(
   use #(actions, scope) <- result.try(case adhoc {
     Some(action) -> Ok(#([action], "ad-hoc:" <> id))
     None -> {
-      use #(status, oid) <- result.try(
-        git.raw(s, ["rev-parse", "--verify", base <> ":gantry.json"]),
-      )
-
-      // The commit is already local, so a nonzero exit means the manifest is
-      // missing, which is a refusal. A fault running Git stays an error.
-      use Nil <- result.try(case status {
-        0 -> Ok(Nil)
-        _ -> Error(fault.Invalid("revision has no gantry.json"))
-      })
-
-      use file <- result.try(git.command(s, ["unpack-file", string.trim(oid)]))
-
-      // The checkout lands beside the mirror, so remove it once it is read.
-      let path = s.dir <> "/" <> string.trim(file)
-      let read = simplifile.read(path)
-      let _ = simplifile.delete_file(path)
-      use manifest <- result.try(
-        read
-        |> result.replace_error(fault.Internal("cannot read build manifest")),
-      )
+      use manifest <- result.try(manifest.read(git.mirror_runner(s), base))
       use planned <- result.map(plan(
         git.mirror_runner(s),
         revision,

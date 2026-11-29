@@ -13,6 +13,7 @@
 import gantry/blobs
 import gantry/fault.{type Fault}
 import gantry/git
+import gantry/manifest
 import gantry/prepare
 import gantry_core/affected
 import gantry_core/graph
@@ -21,9 +22,6 @@ import gleam/json
 import gleam/list
 import gleam/result
 import gleam/string
-
-/// The most bytes a manifest may take.
-const manifest_limit = 1_048_576
 
 /// Plan `target` at `base` and `head` and explain what would run.
 ///
@@ -107,14 +105,7 @@ fn side(
   ),
   Fault,
 ) {
-  use bytes <- result.try(
-    run(["cat-file", "blob", commit <> ":gantry.json"], manifest_limit)
-    |> result.replace_error(fault.Invalid("revision has no gantry.json")),
-  )
-  use manifest <- result.try(
-    bit_array.to_string(bytes)
-    |> result.replace_error(fault.Invalid("gantry.json is not UTF-8")),
-  )
+  use manifest <- result.try(manifest.read(run, commit))
   use entries <- result.try(git.listing(run, commit))
   let snap = prepare.snapshot(entries)
   use planned <- result.map(prepare.plan(run, commit, snap, manifest, target))

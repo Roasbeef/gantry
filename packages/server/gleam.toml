@@ -24,6 +24,8 @@ weft = "== 0.4.6"
 sqlight_loom = "== 1.2.1"
 parrot = "== 2.3.0"
 gun = "== 2.6.0"
+yay = ">= 2.0.2 and < 3.0.0"
 
 [dev_dependencies]
 gleeunit = ">= 1.0.0 and < 2.0.0"
+gantry_pipeline = { path = "../pipeline" }
