@@ -1,6 +1,7 @@
 # Integrate a repository
 
-A project supplies a `gantry.json` at its root. The Gantry operator registers
+A project supplies a `gantry.json`, or a `gantry.yaml` it may
+[generate from Gleam](#write-the-pipeline-in-gleam), at its root. The Gantry operator registers
 the repository, required target, worker pool, and digest-pinned worker image
 in `controller.toml`, so the image and pool belong to the repository, not to
 individual actions. Agents can then build published commits through the API.
@@ -81,7 +82,7 @@ when retrying an admission after a lost response. [CLI and API](running.md#use-t
 ## Declare the graph
 
 The manifest has three keys, and the controller decodes nothing else
-(`graph.gleam`). The file has no version field, and unknown keys in it are
+(`graph.gleam`). A `gantry.yaml` holds the same keys. The file has no version field, and unknown keys in it are
 ignored. Misspelled keys therefore do nothing, unlike in an API request,
 which rejects them.
 
@@ -157,9 +158,39 @@ handled the same way as a PR head. [Design record](adr/004-suites-select-tests-t
 | `root` | `"."` | The directory that holds `go.mod` or `gleam.toml` |
 | `argv` | required | The command each unit runs. `{unit}` becomes `./pkg/a` for a Go package and the module name for a Gleam test module |
 | `inputs` | `[]` | Paths staged in every unit beside its own, such as a tool's configuration |
-| `deps`, `after`, `timeout`, `git` | as for an action | Shared by every unit |
+| `deps`, `after`, `timeout`, `git`, `caches` | as for an action | Shared by every unit |
 
-A suite has no `outputs`, since every unit would claim the same paths. A
+A suite has no `outputs`, since every unit would claim the same paths.
+
+### Caches between units
+
+Each unit stages only its own files into a fresh container, so without help
+every unit compiles its whole dependency closure. An action or a suite may
+name persistent caches with `"caches": ["go"]`, and the worker mounts each
+at `/cache/<name>` from a volume it keeps per slot, repository, image, and
+name. Point the tool at it, for example `GOCACHE=/cache/go`. A cache is
+state outside the cache key, so the operator grants it per repository with
+`caches = true` in `controller.toml`, and a repository without the grant
+runs with none. On the live setup three Go units took 11 s with empty
+caches and 3 s with warm ones.
+
+Use a cache only for a tool whose cache is keyed by content, as Go's is. Gleam
+trusts a compiled module whenever its source's mtime is not newer, and
+every staged file carries the same fixed mtime, so a cached Gleam `build`
+must be refreshed by touching the sources before the build
+(`find src test -type f -exec touch {} +`), which recompiles the package
+and keeps only its dependencies' compiled output. Remove a cache with
+`docker volume rm` and the matching marker under the slot directory's
+`caches/`; volumes carry the label `gantry.cache=1`.
+
+### Ordering within a run
+
+A run offers its ready work in an order chosen at admission: every action
+that failed last time and everything it waits for first, then the longest
+remaining critical path, using the durations this controller last saw. A
+regression fails the run as early as the graph allows, and a long chain
+starts before short leaves. The hints live in the controller's memory, so
+after a restart the manifest's order applies until results arrive. A
 target, a `deps` list, or an `after` list that names a suite stands for all
 of its units.
 
@@ -203,9 +234,10 @@ It prints each action with `affected` and a reason: `new`, `redefined`,
 dependency is affected.
 
 Size proof retention for the units. A target of `U` units records up to `U`
-proofs per commit, and the oldest proofs are dropped first, including ones
-still being reused, so set `[retention] keep_proofs` in `controller.toml` to
-several times the largest target's unit count (at most 5000). Schedule a
+proofs per commit. Retention drops the proofs no run has reused for longest,
+so a stable unit keeps its proof while it is reused, but set `[retention]
+keep_proofs` in `controller.toml` to a few times the largest target's unit
+count (at most 5000). Schedule a
 cold run of the full target, for example nightly on the default branch, with
 `"cache": "cold"` in the build request. Every unit then runs, which catches
 a result that changes with no input changing, such as a test that depends
@@ -217,6 +249,45 @@ put such fixtures in the suite's `inputs`.
 gantry run --json '{"id": "nightly-'"$(date +%F)"'", "repo": "owner/project",
   "revision": "'"$(git rev-parse origin/main)"'", "target": "check", "cache": "cold"}'
 ```
+
+## Write the pipeline in Gleam
+
+A build file can be generated from typed Gleam with `gantry_pipeline`
+([ADR 005](adr/005-pipelines-are-gleam-that-renders-yaml.md)). The controller
+reads `gantry.yaml` or `gantry.json` at the root, never both, and the YAML is
+what `gantry_pipeline` renders.
+
+```gleam
+import gantry/pipeline.{Go}
+
+pub fn main() {
+  let build =
+    pipeline.action("build", ["make", "build"])
+    |> pipeline.inputs(["src", "Makefile"])
+    |> pipeline.outputs(["out/app"])
+  let unit =
+    pipeline.suite("unit", Go, root: ".", run: ["go", "test", "{unit}"])
+    |> pipeline.caches(["go"])
+    |> pipeline.after(build)
+  let fresh =
+    pipeline.action("pipeline-fresh", [
+      "sh", "-ec",
+      "cd pipeline && gleam run -m pipeline > /tmp/gantry.yaml && cmp /tmp/gantry.yaml ../gantry.yaml",
+    ])
+    |> pipeline.inputs(["pipeline", "gantry.yaml"])
+  pipeline.new()
+  |> pipeline.target("check", [unit, fresh])
+  |> pipeline.print
+}
+```
+
+Run `gleam run -m pipeline > ../gantry.yaml` from the pipeline package and
+commit both. An edge takes the step it points at, so an edge to a missing
+step does not compile, and a misspelled field does not either. `render`
+checks names and paths with the controller's own rules and reports every
+problem. The `pipeline-fresh` step fails the target when the committed file
+is stale; its image needs Gleam and the pipeline's dependencies. The
+generated file quotes any value YAML could read as anything but a string.
 
 ## Submit an ordered group
 

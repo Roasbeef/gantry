@@ -86,8 +86,9 @@ are untouched.
 - A suite cannot declare `outputs`, since each unit would claim the same
   paths.
 - Proof retention needs sizing: a target of `U` units keeps `U` proofs per
-  commit, so `[retention] keep_proofs` should be several times the unit count
-  of the largest target.
+  commit. Retention drops the least recently used proof, since a reuse
+  renews it, so `[retention] keep_proofs` should be a few times the unit
+  count of the largest target.
 
 ## Alternatives considered
 

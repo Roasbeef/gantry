@@ -108,6 +108,25 @@ exactly the set `gantry affected` named beforehand. `go test` needed
 `GOTMPDIR` in the workspace, since the worker mounts `/tmp` without execute
 permission ([integrating](integrating.md#run-only-the-tests-an-edit-reaches)).
 
+### Making sparse runs fast (the second half of this pass)
+
+After the suites landed, six gaps against Bazel, Ninja, and Dagger were
+closed on the same branch, each with its own commit and measurement:
+
+| Gap | What changed | Measured |
+| --- | --- | --- |
+| Per-action overhead | An action without outputs gets a `--tmpfs` workspace and no collector or volume, and cleanup removes both containers in one call | 20 output-free actions under a cold build: 18 s before, twice; 9 and 10 s after |
+| No shared build output | `caches` on an action or suite mounts a per-slot volume at `/cache/<name>`, granted per repository by `caches = true` | Three Go units: 11 s with empty caches, 3 s warm. Gleam gains only on dependencies, because it trusts mtimes |
+| Over-inclusion | A Gleam unit stages a touched package's Erlang or JavaScript source only when a reached module has an external of that kind, and `priv` only when something mentions it | Loom, same 40 commits: unit runs 34.6% to 27.5%, median commit 47% to 30% |
+| Retention | A reuse renews its proof in `queue` and `layout`, so retention drops the least recently used | `sweep 1 1000 128`: 802 reuses replayed, 0 layout mismatches, 0 safety violations |
+| Failure feedback | A run offers last run's failures and their prerequisites first | Unit tests in `schedule_test` and `hints_test` |
+| Critical path | Then the longest remaining path, from durations the controller records per action | Same tests; not measured on a fleet |
+
+Pipelines can be written in typed Gleam with `gantry_pipeline`, which
+renders `gantry.yaml`, and the controller reads `gantry.yaml` or
+`gantry.json` ([ADR 005](adr/005-pipelines-are-gleam-that-renders-yaml.md)).
+REAPI compatibility is filed as an issue, not built.
+
 ### What this series changed
 
 It re-measured the controller with retention in place and found the
@@ -505,17 +524,12 @@ is gone, and `packages/server/dev/gantry/bench.gleam` is the benchmark.
 
 None of these is unfinished work somebody forgot.
 
-- **Proofs are dropped oldest first, even while reused.** A suite records a
-  proof per unit, and `queue.retain` keeps the newest `keep_proofs` (at most
-  5,000) by creation, so a stable unit's proof ages out and the unit runs
-  once more. Size `keep_proofs` at several times the largest target's units
-  for now. Retaining by last use changes the claim transition and its
-  simulation, so it is its own slice.
-- **A Gleam unit stages each touched package's foreign files and `priv`
-  whole.** Over-inclusion is safe but costs reuse: on Loom a CSS edit under
-  `web_view` reruns every unit that reaches it. A per-suite option to stage
-  only compiled foreign files would trade that for a loud failure when a
-  test reads an asset at run time.
+- **Scheduling hints are per voter and in memory.** A restart or another
+  voter orders a run by the manifest until results arrive. Persisting them
+  would put a write on every finish.
+- **Cache volumes are not bounded.** An operator removes them by label.
+- **Gleam caches cannot keep the package's own build.** Gleam trusts an
+  mtime that is not newer, and staged files share one fixed mtime.
 - **Planners for other build systems.** A planner action in the sandbox
   (Bazel query, `go list` with build tags) needs an expand transition in the
   queue and is not built. `go.work` is ignored.
