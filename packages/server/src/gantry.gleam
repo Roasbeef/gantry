@@ -24,6 +24,7 @@ import gantry/internal/ffi_host
 import gantry/internal/ffi_presence
 import gantry/reconcile
 import gantry/store
+import gantry/watch
 import gleam/erlang/process
 import gleam/otp/actor
 import gleam/otp/static_supervisor as supervisor
@@ -74,7 +75,8 @@ fn start() -> Result(process.Pid, String) {
   |> result.map_error(fn(_) { "cannot start the controller supervisor" })
 }
 
-/// One supervisor over the listener and the reconciler. Each restarts alone.
+/// One supervisor over the listener, the reconciler and the CI watcher.
+/// Each restarts alone.
 fn supervise(
   cfg: Config,
 ) -> Result(actor.Started(supervisor.Supervisor), actor.StartError) {
@@ -86,6 +88,7 @@ fn supervise(
   supervisor.new(supervisor.OneForOne)
   |> supervisor.restart_tolerance(intensity: 5, period: 60)
   |> supervisor.add(reconcile.supervised(cfg))
+  |> supervisor.add(watch.supervised(cfg))
   |> supervisor.add(mist.supervised(listener))
   |> supervisor.start
 }

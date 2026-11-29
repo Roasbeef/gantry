@@ -6,27 +6,33 @@ is open on purpose. It is rewritten at the end of each body of work and is
 not appended to. [Tour of the code](guide/tour.md) ·
 [Status](architecture/runtime.md#status)
 
-**This pass (2026-11-29).** Branch `smart-test-diffing`, on
-`main` at `ff36c25`, adds suites: a manifest entry that runs a Go module's or
-a Gleam package's tests as one action per test unit, so an edit reruns only
-the units whose files it touched
+**This pass (2026-11-29, second).** Branch `ci-on-demand`, stacked
+on `smart-test-diffing` (PR #31) at `b36399d`, makes the
+controller a repository's CI ([#26](https://github.com/Roasbeef/gantry/issues/26),
+[below](#gantry-as-a-repositorys-ci),
+[ADR 006](adr/006-ci-polls-and-posts-statuses-on-demand.md)). At its head
+`make check` exits 0 (134 core tests on BEAM and on JavaScript, 223 server
+tests, 33 dashboard tests, 4 `gantry_pipeline` tests on each target, lint 0
+errors and 40 warnings), `scripts/queue-dst.sh sweep 1 1000 128` reports 0
+safety violations, and the new `scripts/queue-dst.sh ci 1 2000 128` reports
+0 broken seeds. With the installed release and `GANTRY_WORKER_NOFILE=16384`,
+`make e2e` exits 0 with 14 checks. The watcher runs in that release but polls
+nothing, since the harness repository has no `ci` table. **Not run:** a live
+poll and status post against GitHub. This session reached GitHub only through
+its Git proxy, so the pilot in
+[adopting Gantry for Loom](#adopting-gantry-for-loom) item 1 is still the
+exit.
+
+**The pass before (2026-11-29).** Branch `smart-test-diffing`,
+on `main` at `ff36c25`, adds suites: a manifest entry that runs a Go
+module's or a Gleam package's tests as one action per test unit, so an edit
+reruns only the units whose files it touched
 ([below](#running-only-the-tests-an-edit-reaches),
 [ADR 004](adr/004-suites-select-tests-through-the-cache.md)). At its head
-`make check` exits 0 (117 core tests on BEAM and on JavaScript, 211 server
-tests, 33 dashboard tests, 4 `gantry_pipeline` tests on each target, lint 0
-errors and 41 warnings against `main`'s 38, the three new ones a `Bool`
-on the hints bridge, a `Bool` helper in the pipeline renderer, and a
-catch-all in a test helper),
-`scripts/queue-dst.sh sweep 1 1000 128` reports 0 safety violations and 0
-layout mismatches, and
-`scripts/queue-dst.sh guided 1 64` exits 0. On this host, with the installed
-release and `GANTRY_WORKER_NOFILE=16384` (its hard open-file limit is 20,000,
-below the worker's default of 65,536), `make e2e` exits 0 with 14 checks,
-including a new one that runs a suite across voters: every unit once, then only
-the edited unit with the other reused, then all again under a cold build, and
-`gantry affected` naming the edited file. The queue, the TLA+
-model, and the simulations are untouched, since a suite expands before
-admission into ordinary actions. The earlier figures below were not re-run.
+`make check` exited 0 (117 core, 211 server, 33 dashboard, 4 pipeline tests),
+the queue sweep reported 0 safety violations and 0 layout mismatches, and
+`make e2e` exited 0 with 14 checks, including one that runs a suite across
+voters.
 
 **Baseline.** `main` at `1daf7b9` (2026-11-27). Its last code commit is
 `5c95c58` (#22, the attempt cgroup), and everything after it is
@@ -69,6 +75,55 @@ including a worker sent SIGTERM mid-action whose run passes.
 | Loom on the fleet | Eleven actions (a shared `prepare` and ten lanes) on two `loom` slots, every lane's outcome matching Loom's CI. Estimated makespan about 12.5 minutes against 47 for the first run. Proposed to Loom in [Roasbeef/loom#1408](https://github.com/Roasbeef/loom/pull/1408), started by hand, not wired to Loom's CI |
 | Documentation | Brought level with the code in this pass, and a tour, an API reference, a scheduling page, and an operations page added |
 | Dashboard | A Lustre pressure board at `/ui` reads `GET /v1/fleet` with an optional view token, verified against a local controller and two Docker slots, and not yet against the live fleet ([design note](design-notes/dashboard.md)) |
+
+### Gantry as a repository's CI
+
+A `ci` table on a repository in `controller.toml` makes the controller poll
+GitHub and post a `gantry/<target>` commit status on each head it builds
+([integrating](integrating.md#run-as-the-repositorys-ci)). The decisions are
+pure, in `gantry_core/ci`:
+- `decide` picks the heads, from the trigger, the open pulls, the writers'
+  `/gantry check` requests, and the watched branches.
+- `reconcile` and `stale` change the stored reports.
+- `desired` derives each status from the report and its run.
+
+`gantry/watch` is the actor. It takes a per-repository lease in the store,
+polls with an ETag, records reports under `ci/<repo>/<run>`, admits their
+runs, and posts what changed.
+
+| Trigger | Builds unasked |
+| --- | --- |
+| `manual` (default) | nothing, only a writer's `/gantry check` |
+| `ready` | heads of pulls that are not drafts |
+| `push` | every head |
+
+A fork builds only on a writer's request, and until then its status stays
+pending with a note.
+
+The report is the durable intent, written before admission and before any
+post. Admission is idempotent by run ID, a post is idempotent on GitHub, and
+a report swap compares what it read, so every crash point recovers by
+identity. ADR 006 has the crash table.
+
+`ci_dst` simulates two controllers over the production decisions, with five
+faults:
+- a post whose answer is lost
+- a post that fails
+- a stop between the reports and the comment mark
+- two polls from one read
+- a request read after a newer push
+
+It checks six invariants:
+- no success without a passing run
+- one report per head
+- manual and fork builds only on a request
+- a final status recorded once
+- every run's result shown after the heal
+- every report's status recorded after the heal
+
+Planted bugs in `decide`, `desired` and `stale` each fail it. The server
+tests drive `gantry/watch` against a real store and a local remote, with
+GitHub replaced by a fake that can lose posts.
 
 ### Running only the tests an edit reaches
 
@@ -193,8 +248,8 @@ operations. Each row says whose it is and what done looks like.
 
 | # | Gap | Whose | Done when |
 | --- | --- | --- | --- |
-| 1 | **Gantry cannot be CI.** It starts no run on its own and posts nothing back. Build the poller and commit statuses of [#26](https://github.com/Roasbeef/gantry/issues/26): poll open pulls and watched branches (the gateway is tailnet-only, so GitHub cannot call a webhook), admit by a run ID derived from repository, PR and head, post `pending` then the result as a durable intent, and build only heads from authors with write access | Gantry | A push to a Loom PR shows `gantry/check` within one poll interval and ends with the run's result, and a leader killed before the post still ends with the right status |
-| 2 | **The fleet reads a local mirror.** `fleet/loom` in `controller.toml` has `local_remote = …/loom.git`, filled by hand. Point it at GitHub (`name = "Roasbeef/loom"`, no `local_remote`) and give the controller a fine-grained `GH_TOKEN` with `contents: read`, `pull_requests: read` and `statuses: write` | Fleet | A run admits a Loom PR head fetched from GitHub through the mirror |
+| 1 | **Pilot Gantry as CI.** The poller and commit statuses of [#26](https://github.com/Roasbeef/gantry/issues/26) are built ([above](#gantry-as-a-repositorys-ci)) and not yet run against GitHub. Add `[repository.ci]` with `trigger = "ready"` and `branches = ["main"]` to `fleet/loom`, give `GH_TOKEN` the scopes in item 2 plus `issues: read`, and watch one PR | Gantry and fleet | A push to a Loom PR shows `gantry/check` within one poll interval and ends with the run's result, and a leader killed before the post still ends with the right status |
+| 2 | **The fleet reads a local mirror.** `fleet/loom` in `controller.toml` has `local_remote = …/loom.git`, filled by hand. Point it at GitHub (`name = "Roasbeef/loom"`, no `local_remote`) and give the controller a fine-grained `GH_TOKEN` with `contents: read`, `pull_requests: read`, `issues: read` and `statuses: write` | Fleet | A run admits a Loom PR head fetched from GitHub through the mirror |
 | 3 | **`eval` does not compile on Loom's main.** The `check` target stops scheduling at the first failure, so every run skips the client lanes, and the Actions `gate` fails for the same reason | Loom | `scripts/check.sh eval` exits 0 on Loom's main |
 | 4 | **Land the lanes.** [Roasbeef/loom#1408](https://github.com/Roasbeef/loom/pull/1408) adds `gantry.json`, `scripts/gantry_lane.sh` and `docs/gantry.md` | Loom | Merged |
 | 5 | **Lockfile changes break the image.** The action image carries an offline Hex and Go cache and a warm build, so a PR that adds a dependency fails, and a stale warm build only costs time. Rebuild and push the image when a lockfile changes on main, and pin the new digest in `controller.toml` | Loom and fleet | A dependency bump on main produces a new image digest without a hand step; until then, a documented rebuild command |

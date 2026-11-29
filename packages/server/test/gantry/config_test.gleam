@@ -1,7 +1,9 @@
 import gantry/api
 import gantry/config
 import gantry/fault
+import gantry_core/ci
 import gleam/dict
+import gleam/list
 import gleam/option
 import gleam/string
 
@@ -160,4 +162,49 @@ pub fn a_worker_token_cannot_be_the_view_token_test() {
   let text = document(worker_entry("linux-01", view))
   let assert Error(_) =
     config.parse(text, config.Secrets(..secrets(), view: option.Some(view)))
+}
+
+/// A configuration whose one repository carries `ci`, a TOML table body.
+fn with_ci(extra: String, ci: String) -> String {
+  document(worker_entry("linux-01", "token-for-linux-01"))
+  <> extra
+  <> "\n[repository.ci]\n"
+  <> ci
+}
+
+pub fn a_ci_table_is_off_by_default_and_manual_when_present_test() {
+  let assert Ok(repo) = dict.get(loaded().repositories, "owner/project")
+  assert repo.ci == option.None
+
+  let assert Ok(cfg) = config.parse(with_ci("", ""), secrets())
+  let assert Ok(repo) = dict.get(cfg.repositories, "owner/project")
+  assert repo.ci == option.Some(config.Watch(ci.Manual, [], 30, option.None))
+
+  let text =
+    with_ci(
+      "",
+      "trigger = \"ready\"\nbranches = [\"main\"]\npoll_seconds = 15\nurl = \"https://g.example/ui\"\n",
+    )
+  let assert Ok(cfg) = config.parse(text, secrets())
+  let assert Ok(repo) = dict.get(cfg.repositories, "owner/project")
+  assert repo.ci
+    == option.Some(config.Watch(
+      ci.WhenReady,
+      ["main"],
+      15,
+      option.Some("https://g.example/ui"),
+    ))
+}
+
+pub fn a_ci_table_outside_its_bounds_is_refused_test() {
+  let refused = [
+    with_ci("", "trigger = \"always\"\n"),
+    with_ci("", "poll_seconds = 1\n"),
+    with_ci("", "branches = [\"main\", \"main\"]\n"),
+    with_ci("", "url = \"http://g.example\"\n"),
+    with_ci("local_remote = \"/srv/git/project.git\"\n", ""),
+  ]
+  list.each(refused, fn(text) {
+    let assert Error(_) = config.parse(text, secrets())
+  })
 }

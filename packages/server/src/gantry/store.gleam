@@ -28,6 +28,7 @@
 import gantry/fault.{type Fault}
 import gantry/internal/ffi_host
 import gantry/internal/ffi_khepri.{Accepted, Stale}
+import gantry_core/ci
 import gantry_core/layout
 import gantry_core/protocol
 import gantry_core/queue
@@ -598,4 +599,75 @@ fn retain_batches(
     True, passes if passes > 1 -> retain_batches(retention, passes - 1)
     True, _ | False, _ -> Ok(Nil)
   }
+}
+
+/// Every CI report of a repository. A majority confirms the answer.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // store.reports("owner/project")
+/// ```
+pub fn reports(repo: String) -> Result(List(ci.Report), Fault) {
+  transact(Unordered, layout.reports(_, repo))
+}
+
+/// Replace a CI report only if it still holds `from`. The result says
+/// whether this call applied the change.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // store.swap_report("owner/project", "ci-1", None, Some(report))
+/// ```
+pub fn swap_report(
+  repo: String,
+  run: String,
+  from: Option(ci.Report),
+  to: Option(ci.Report),
+) -> Result(Bool, Fault) {
+  transact(Unordered, layout.swap_report(_, repo, run, from, to))
+}
+
+/// The newest comment ID a poll of the repository has read.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // store.mark("owner/project")
+/// ```
+pub fn mark(repo: String) -> Result(Option(Int), Fault) {
+  transact(Unordered, layout.mark(_, repo))
+}
+
+/// Move the comment mark forward from the value this poll read.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // store.advance_mark("owner/project", None, 42)
+/// ```
+pub fn advance_mark(
+  repo: String,
+  from: Option(Int),
+  to: Int,
+) -> Result(Bool, Fault) {
+  transact(Unordered, layout.advance_mark(_, repo, from, to))
+}
+
+/// Take or renew the repository's polling lease until a wall-clock time in
+/// milliseconds. The result says whether this controller holds it.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // store.take_lease("owner/project", "gantry1@a", now, now + 90_000)
+/// ```
+pub fn take_lease(
+  repo: String,
+  holder: String,
+  now: Int,
+  until: Int,
+) -> Result(Bool, Fault) {
+  transact(Unordered, layout.take_lease(_, repo, holder, now, until))
 }

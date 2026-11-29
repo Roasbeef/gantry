@@ -25,6 +25,17 @@ run(["sweep", F, C, E]) ->
         0 -> ok;
         _ -> halt(1)
     end;
+run(["ci", F, C, E]) ->
+    First = number(F, 1, 2147483646),
+    Count = number(C, 1, 1000000),
+    Events = number(E, 1, 4096),
+    {Micros, Broken} = timer:tc(fun() -> ci_dst:sweep(First, Count, Events) end),
+    io:format("ci first=~B seeds=~B events=~B seconds=~.3f broken_seeds=~B~n",
+        [First, Count, Events, Micros / 1000000, Broken]),
+    case Broken of
+        0 -> ok;
+        _ -> halt(1)
+    end;
 run(["growth", N]) ->
     {Largest, Held, Reused} = queue_churn_dst:growth(number(N, 1, 100000)),
     io:format("growth runs=~s largest_state_bytes=~B runs_held=~B proofs_reused=~B~n",
@@ -53,7 +64,7 @@ run(["guided", S, C]) ->
         [Seed, Count, length(Corpus), length(Seen), Micros / 1000000]);
 run(_) ->
     io:format(standard_error,
-        "Usage: scripts/queue-dst.sh swarm SEED COUNT EVENTS | replay SEED EVENTS | ops MASK [BYTE ...] | guided SEED COUNT | sweep FIRST COUNT EVENTS | churn SEED EVENTS | growth RUNS~n", []),
+        "Usage: scripts/queue-dst.sh swarm SEED COUNT EVENTS | replay SEED EVENTS | ops MASK [BYTE ...] | guided SEED COUNT | sweep FIRST COUNT EVENTS | ci FIRST COUNT EVENTS | churn SEED EVENTS | growth RUNS~n", []),
     halt(2).
 
 number(Text, Low, High) ->

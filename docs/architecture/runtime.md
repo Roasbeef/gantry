@@ -483,7 +483,11 @@ groups, retention, and a guarded landing against a local bare remote.
 **Verified live on GitHub:** exact landing, PR reconciliation, and idempotent
 workflow comments on a disposable, unprotected target branch
 ([pilot](../integrating.md#check-a-live-deployment)).
-**Built and verified locally:** suites that run one action per Go package or
+**Built and verified locally:** the controller as a repository's CI,
+which polls GitHub, builds the heads its trigger selects or a writer asks
+for, and posts commit statuses
+([ADR 006](../adr/006-ci-polls-and-posts-statuses-on-demand.md)), not yet run
+against GitHub; suites that run one action per Go package or
 Gleam test module, so an edit reruns only the units whose files it touched,
 and `gantry affected` to explain it
 ([ADR 004](../adr/004-suites-select-tests-through-the-cache.md)); a
@@ -494,7 +498,9 @@ an optional view token, and the dashboard that `gantryd` serves at `/ui`
 **Open:**
 
 - A deployment with protected-branch rules needs its own pilot, using the
-  controller identity it will run with. This is the only GitHub item left.
+  controller identity it will run with.
+- The CI poller and commit statuses need a live pilot on a GitHub
+  repository ([handoff](../next.md#adopting-gantry-for-loom), item 1).
 - The queue is stored as one key per run with small indexes
   ([ADR 001](../adr/001-khepri-owns-queue-decisions.md#addendum--2026-11-24--the-indexed-layout)).
   On the four-vCPU benchmark host one voter holds 100 actions per second across

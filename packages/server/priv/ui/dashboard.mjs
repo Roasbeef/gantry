@@ -5,13 +5,14 @@
    input 630351765fb78a9dc0b6a54e605fd607e49eca1216d9dd47a4d3520860231c8a  packages/dashboard/manifest.toml
    input 543c4d8d5dabc4f949044102e3d6629159c7450f2217ed4be99e647bf6d44465  packages/core/src/gantry_core/affected.gleam
    input 905103d05a3b9c5b695ebb6379c191f152ec74f56b12beba881fd899a7a9e824  packages/core/src/gantry_core/chunks.gleam
+   input 7ef82dd369890fc06b17760ea35e5e8814b1a2b5c01ecd42844f4bb4450b6db9  packages/core/src/gantry_core/ci.gleam
    input b1853204fe8da9b3b25ea922fc4eaf7ca9cc3268854972554501c39e52a7b400  packages/core/src/gantry_core/fleet.gleam
    input 4c3147cee6348abd359ff92ea0663a35896aecd5d3d1479e7e2d8181e8098d68  packages/core/src/gantry_core/gleam_suite.gleam
    input 7c45b76d42fc63caa00019e6d29594d0460c3c3864514069314b36ca65a5b455  packages/core/src/gantry_core/go_suite.gleam
    input ab7752f3c4ea2c775f8af07c6849e0b4ab4690c18578faf38e7e70d5e6e43ed3  packages/core/src/gantry_core/graph.gleam
    input ab615e4affd0c185114b5172f853c9813457821c89341daef6617bf12c833452  packages/core/src/gantry_core/image.gleam
    input 6486683361b82f3295806c903cf1ac70932ccb3690c474d881bb8dcca7b42221  packages/core/src/gantry_core/job.gleam
-   input da06d2b8539ccfecddf23a8a0290d871aaa3e5c9ce63caf53bbab909d96b5d23  packages/core/src/gantry_core/layout.gleam
+   input 5ed9a1a35303b30ef53c6fb895b2f99f76f3517f03622ab8e37245c977c79b31  packages/core/src/gantry_core/layout.gleam
    input f89c1d44234438a2dbd970116006a31659d696494ebd3b3bd02b21100286a3a3  packages/core/src/gantry_core/protocol.gleam
    input f792db74d7826a7dc21841ce907a329067b04843a0dc2a51d96cf7bfd22f4d9f  packages/core/src/gantry_core/queue.gleam
    input 99bf7e53e5c6a13342dc812a2529f193e64544d71896c179a1fc75344dd27a6a  packages/core/src/gantry_core/request.gleam

@@ -41,6 +41,32 @@
 //// caches = true
 //// ```
 ////
+//// ## CI
+////
+//// A `ci` table makes the controller act as the repository's CI: it polls
+//// GitHub for open pull requests and the listed branches, builds the heads
+//// its trigger selects with the repository's `target`, and posts a commit
+//// status named `gantry/<target>` on each. Without the table nothing is
+//// polled, and runs start only from the API.
+////
+//// ```toml
+//// [[repository]]
+//// name = "owner/project"
+////
+//// [repository.ci]
+//// trigger = "ready"           # manual (default), ready, or push
+//// branches = ["main"]         # always built on every new head
+//// poll_seconds = 30           # 10 to 600 (default 30)
+//// url = "https://gantry.example/ui"  # optional link on each status
+//// ```
+////
+//// `manual` builds a pull request only when someone with write access
+//// comments `/gantry check`. `ready` also builds every head of a pull
+//// request that is not a draft, and `push` every head of every one. A pull
+//// request from a fork is built only on such a comment. `GH_TOKEN` then
+//// needs `pull_requests: read`, `issues: read` and `statuses: write` beside
+//// `contents: read`.
+////
 //// ## Retention
 ////
 //// Terminal runs and remembered proofs are bounded, and the queue holds at
@@ -55,6 +81,7 @@
 
 import envoy
 import gantry/blobs
+import gantry_core/ci
 import gantry_core/job
 import gantry_core/queue
 import gantry_core/request
@@ -93,6 +120,17 @@ pub type Repository {
     image: String,
     sandbox: sandbox.Profile,
     caches: Caches,
+    ci: Option(Watch),
+  )
+}
+
+/// How the controller acts as a repository's CI.
+pub type Watch {
+  Watch(
+    trigger: ci.Trigger,
+    branches: List(String),
+    poll_seconds: Int,
+    url: Option(String),
   )
 }
 
@@ -394,9 +432,14 @@ fn config_decoder() {
         False -> decode.success(NoCaches)
       }
     })
+    use watch <- decode.optional_field(
+      "ci",
+      None,
+      decode.map(watch_decoder(), Some),
+    )
     decode.success(#(
       #(name, branch, target, pool, image, local, github_target, profile),
-      caches,
+      #(caches, watch),
     ))
   }
   let worker = {
@@ -434,10 +477,10 @@ fn config_decoder() {
 fn validate_repository(
   entry: #(
     #(String, String, String, String, String, String, String, sandbox.Profile),
-    Caches,
+    #(Caches, Option(Watch)),
   ),
 ) -> Result(#(String, Repository), String) {
-  let #(row, caches) = entry
+  let #(row, #(caches, watch)) = entry
   let #(name, branch, target, pool, image, local, github_target, profile) = row
   let name = string.lowercase(name)
 
@@ -448,6 +491,13 @@ fn validate_repository(
     "", _ -> Error("github_target must be default or registered")
     path, "default" -> Ok(Local(path))
     _, _ -> Error("github_target is only supported for GitHub repositories")
+  })
+
+  // Polling and statuses speak to GitHub, so a local remote has no CI.
+  use watch <- result.try(case watch, provider {
+    None, _ -> Ok(None)
+    Some(_), Local(_) -> Error("ci needs a GitHub repository")
+    Some(watch), GitHub(_) -> validate_watch(watch) |> result.map(Some)
   })
 
   // Archive and push operands come from the operator's registered policy.
@@ -463,8 +513,61 @@ fn validate_repository(
     True ->
       Ok(#(
         name,
-        Repository(name, provider, branch, target, pool, image, profile, caches),
+        Repository(
+          name,
+          provider,
+          branch,
+          target,
+          pool,
+          image,
+          profile,
+          caches,
+          watch,
+        ),
       ))
     False -> Error("invalid repository settings or unpinned OCI image")
+  }
+}
+
+/// Decode a repository's `ci` table.
+fn watch_decoder() -> decode.Decoder(Watch) {
+  use trigger <- decode.optional_field("trigger", ci.Manual, {
+    use text <- decode.then(decode.string)
+
+    // An unknown trigger is a configuration error, never a default.
+    case text {
+      "manual" -> decode.success(ci.Manual)
+      "ready" -> decode.success(ci.WhenReady)
+      "push" -> decode.success(ci.EveryPush)
+      _ -> decode.failure(ci.Manual, "trigger")
+    }
+  })
+  use branches <- decode.optional_field(
+    "branches",
+    [],
+    decode.list(decode.string),
+  )
+  use poll_seconds <- decode.optional_field("poll_seconds", 30, decode.int)
+  use url <- decode.optional_field("url", None, decode.map(decode.string, Some))
+  decode.success(Watch(trigger, branches, poll_seconds, url))
+}
+
+/// Hold a `ci` table to its bounds: a poll interval GitHub's rate limit
+/// absorbs, distinct branch names, and an HTTPS link.
+fn validate_watch(watch: Watch) -> Result(Watch, String) {
+  case
+    watch.poll_seconds >= 10
+    && watch.poll_seconds <= 600
+    && list.unique(watch.branches) == watch.branches
+    && list.all(watch.branches, fn(branch) {
+      branch != "" && !string.starts_with(branch, "-")
+    })
+    && option.map(watch.url, string.starts_with(_, "https://")) != Some(False)
+  {
+    True -> Ok(watch)
+    False ->
+      Error(
+        "ci needs poll_seconds from 10 to 600, distinct branch names, and an https url",
+      )
   }
 }

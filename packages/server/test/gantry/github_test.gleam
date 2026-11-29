@@ -3,6 +3,8 @@ import gantry/github.{
   Behind, Blocked, Clean, Closed, Denied, Draft, Merged, Open, Pending,
   Permitted, Ready, Undetermined,
 }
+import gantry_core/ci
+import gleam/option.{None, Some}
 import gleam/string
 
 const rest_body =
@@ -90,4 +92,39 @@ pub fn narrowed_branch_policy_denies_only_the_default_target_test() {
 
 fn replace(text: String, from: String, to: String) -> String {
   string.replace(text, from, to)
+}
+
+pub fn an_open_pulls_listing_names_forks_and_drafts_test() {
+  let body =
+    "[{\"number\":7,\"draft\":false,\"head\":{\"sha\":\"a1\",\"repo\":{\"full_name\":\"Owner/Project\"}}},
+      {\"number\":8,\"draft\":true,\"head\":{\"sha\":\"b2\",\"repo\":{\"full_name\":\"someone/project\"}}},
+      {\"number\":9,\"draft\":false,\"head\":{\"sha\":\"c3\",\"repo\":null}}]"
+  assert github.parse_pulls(body, "owner/project")
+    == Ok([
+      ci.Pull(7, "a1", ci.Ready, ci.Upstream),
+      ci.Pull(8, "b2", ci.Drafting, ci.Fork),
+      ci.Pull(9, "c3", ci.Ready, ci.Fork),
+    ])
+}
+
+pub fn a_comment_names_its_pull_through_its_link_test() {
+  let body =
+    "[{\"id\":3,\"html_url\":\"https://github.com/o/p/pull/12#issuecomment-3\",\"user\":{\"login\":\"m\"},\"body\":\"/gantry check\"},
+      {\"id\":2,\"html_url\":\"https://github.com/o/p/issues/4#issuecomment-2\",\"user\":{\"login\":\"m\"},\"body\":\"hi\"}]"
+  assert github.parse_comments(body)
+    == Ok([
+      github.Comment(3, Some(12), "m", "/gantry check"),
+      github.Comment(2, None, "m", "hi"),
+    ])
+}
+
+pub fn write_maintain_and_admin_count_as_writers_test() {
+  let of = fn(level) {
+    github.parse_authority("{\"permission\":\"" <> level <> "\"}")
+  }
+  assert of("admin") == Ok(ci.Writer)
+  assert of("write") == Ok(ci.Writer)
+  assert of("read") == Ok(ci.Reader)
+  assert of("none") == Ok(ci.Reader)
+  assert github.parse_authority("{}") == Error(Nil)
 }

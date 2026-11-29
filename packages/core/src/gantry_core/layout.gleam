@@ -36,6 +36,12 @@
 //// | `done/<seq>` | The run's ID | Finished runs, oldest first, for retention |
 //// | `proof/<repo>/<recipe>` | Proofs with their numbers | Reuse by key |
 //// | `proofs/<n>` | The proof's group | Proofs by last use, oldest first, for retention. A claim that reuses a proof renumbers it (`renew`) |
+//// | `ci/<repo>/<run>` | A `ci.Report` | The durable intent behind one head's commit status |
+//// | `cimark/<repo>` | A comment ID | The newest comment a poll has read, where the next scan stops |
+//// | `cilease/<repo>` | `{holder, until}` | The controller that polls the repository until a wall-clock time |
+////
+//// The `ci` keys belong to the repository's CI and are never read by a
+//// queue transition, so a CI plan expects and writes only its own keys.
 ////
 //// A name inside a key is `x` followed by its hex, so no name can hold a
 //// path separator, and a counter is zero padded, so keys sort in order.
@@ -48,6 +54,7 @@
 //// changed is refused. Listing a prefix is only used to find candidates. A
 //// candidate is trusted only once its own key is expected.
 
+import gantry_core/ci
 import gantry_core/protocol
 import gantry_core/queue.{type Run, type State}
 import gleam/bit_array
@@ -1516,4 +1523,167 @@ pub fn import_state(state: State) -> List(Write) {
     group_puts,
     order_puts,
   ])
+}
+
+// ---------------------------------------------------------------------------
+// CI reports
+// ---------------------------------------------------------------------------
+
+/// Decode one stored CI value with its decoder, as a `Corrupt` failure when
+/// this release did not write it.
+fn decode_ci(
+  value: Option(String),
+  decoder: decode.Decoder(a),
+  what: String,
+) -> Result(Option(a), Failure) {
+  option_result(value, fn(text) {
+    json.parse(text, decoder)
+    |> result.map_error(fn(_) { Corrupt("invalid " <> what) })
+  })
+}
+
+/// Every CI report of a repository, ordered by run ID.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // layout.reports(reader, "owner/project")
+/// ```
+pub fn reports(
+  reader: Reader,
+  repo: String,
+) -> Result(Plan(List(ci.Report)), Failure) {
+  let prefix = ["ci", name(repo)]
+  use found <- result.try(children(reader, prefix))
+  use reports <- result.try(
+    list.try_map(found, fn(pair) {
+      json.parse(pair.1, ci.decoder())
+      |> result.replace_error(Corrupt("invalid CI report"))
+    }),
+  )
+  plan(
+    [
+      Keys(prefix, keys_of(found)),
+      ..list.map(found, fn(pair) { Is(pair.0, Some(pair.1)) })
+    ],
+    [],
+    reports,
+  )
+}
+
+/// Replace one CI report if the store still holds `from`, writing `to`, or
+/// deleting it for `None`. The receipt says whether the swap applied; a
+/// report another controller changed first is left alone.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // layout.swap_report(reader, "o/p", "ci-1", None, Some(report))
+/// ```
+pub fn swap_report(
+  reader: Reader,
+  repo: String,
+  run: String,
+  from: Option(ci.Report),
+  to: Option(ci.Report),
+) -> Result(Plan(Bool), Failure) {
+  let key = ["ci", name(repo), name(run)]
+  use raw <- result.try(fetch(reader, key))
+  use current <- result.try(decode_ci(raw, ci.decoder(), "CI report"))
+
+  // No report to write deletes the key.
+  let write = case to {
+    Some(report) -> Put(key, json.to_string(ci.encode(report)))
+    None -> Delete(key)
+  }
+
+  // Only the expected report may be replaced, so two controllers acting on
+  // the same observation apply it once.
+  case current == from, current == to {
+    True, False -> plan([Is(key, raw)], [write], True)
+    True, True | False, _ -> plan([Is(key, raw)], [], False)
+  }
+}
+
+/// The newest comment ID a poll of the repository has read, if any.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // layout.mark(reader, "owner/project")
+/// ```
+pub fn mark(
+  reader: Reader,
+  repo: String,
+) -> Result(Plan(Option(Int)), Failure) {
+  let key = ["cimark", name(repo)]
+  use raw <- result.try(fetch(reader, key))
+  use found <- result.try(decode_ci(raw, decode.int, "comment mark"))
+  plan([Is(key, raw)], [], found)
+}
+
+/// Move the comment mark from `from` to `to`, if no other poll moved it.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // layout.advance_mark(reader, "owner/project", None, 42)
+/// ```
+pub fn advance_mark(
+  reader: Reader,
+  repo: String,
+  from: Option(Int),
+  to: Int,
+) -> Result(Plan(Bool), Failure) {
+  let key = ["cimark", name(repo)]
+  use raw <- result.try(fetch(reader, key))
+  use current <- result.try(decode_ci(raw, decode.int, "comment mark"))
+
+  // A mark only moves forward, and only from the value this poll read.
+  case current == from && Some(to) != current {
+    True -> plan([Is(key, raw)], [Put(key, int.to_string(to))], True)
+    False -> plan([Is(key, raw)], [], False)
+  }
+}
+
+/// Take or renew the repository's polling lease for `holder` until `until`,
+/// in wall-clock milliseconds. A lease held by another controller that has
+/// not lapsed at `now` is refused, so one controller polls at a time.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // layout.take_lease(reader, "owner/project", "gantry1@a", 0, 90_000)
+/// ```
+pub fn take_lease(
+  reader: Reader,
+  repo: String,
+  holder: String,
+  now: Int,
+  until: Int,
+) -> Result(Plan(Bool), Failure) {
+  let key = ["cilease", name(repo)]
+  let lease = {
+    use holder <- decode.field("holder", decode.string)
+    use until <- decode.field("until", decode.int)
+    decode.success(#(holder, until))
+  }
+  use raw <- result.try(fetch(reader, key))
+  use current <- result.try(decode_ci(raw, lease, "CI lease"))
+
+  // A lease is free when absent, already ours, or lapsed.
+  let free = case current {
+    None -> True
+    Some(#(owner, ends)) -> owner == holder || ends < now
+  }
+
+  let value =
+    json.object([#("holder", json.string(holder)), #("until", json.int(until))])
+    |> json.to_string
+
+  // A free or own lease is written with the new deadline.
+  case free {
+    True -> plan([Is(key, raw)], [Put(key, value)], True)
+    False -> plan([Is(key, raw)], [], False)
+  }
 }

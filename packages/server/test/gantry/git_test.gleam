@@ -36,6 +36,7 @@ fn config_for(
       image: "image@sha256:" <> string.repeat("a", 64),
       sandbox: sandbox.Strict,
       caches: config.NoCaches,
+      ci: option.None,
     )
   let cfg =
     config.Config(
