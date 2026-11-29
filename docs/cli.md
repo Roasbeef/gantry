@@ -63,6 +63,21 @@ schema and defaults.
 Keep the same ID and inputs when retrying admission after an ambiguous
 response. Use a new ID when the requested inputs change.
 
+## See what an edit makes run
+
+```sh
+gantry affected check origin/main        # HEAD against origin/main
+gantry affected check BASE HEAD
+```
+
+`affected` plans the target at both revisions from the checkout in the
+working directory, exactly as a controller would, and needs no controller or
+credentials. Its JSON names each action at the head with `affected` and a
+`reason` (`new`, `redefined`, `changed` with `paths`, or `upstream` with the
+`dependency`), counts both, and lists any suite that `widened` to one action
+with the planner's reason. It assumes the image, pool, and sandbox are the
+same at both revisions, since `controller.toml` holds them.
+
 ## Preview and submit an ordered group
 
 The `--json` option accepts a request object inline. Use `--json -` to

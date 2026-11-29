@@ -6,6 +6,24 @@ is open on purpose. It is rewritten at the end of each body of work and is
 not appended to. [Tour of the code](guide/tour.md) ·
 [Status](architecture/runtime.md#status)
 
+**This pass (2026-11-29).** Branch `claude/smart-test-diffing-0p2oke`, on
+`main` at `ff36c25`, adds suites: a manifest entry that runs a Go module's or
+a Gleam package's tests as one action per test unit, so an edit reruns only
+the units whose files it touched
+([below](#running-only-the-tests-an-edit-reaches),
+[ADR 004](adr/004-suites-select-tests-through-the-cache.md)). At its head
+`make check` exits 0 (110 core tests on BEAM and on JavaScript, 203 server
+tests, 33 dashboard tests, lint 0 errors and 38 warnings, the same 38 as
+`main` with this checkout's vendored linter) and
+`scripts/queue-dst.sh guided 1 64` exits 0. On this host, with the installed
+release and `GANTRY_WORKER_NOFILE=16384` (its hard open-file limit is 20,000,
+below the worker's default of 65,536), `make e2e` exits 0 with 14 checks,
+including a new one that runs a suite across voters: every unit once, then only
+the edited unit with the other reused, then all again under a cold build, and
+`gantry affected` naming the edited file. The queue, the TLA+
+model, and the simulations are untouched, since a suite expands before
+admission into ordinary actions. The earlier figures below were not re-run.
+
 **Baseline.** `main` at `1daf7b9` (2026-11-27). Its last code commit is
 `5c95c58` (#22, the attempt cgroup), and everything after it is
 documentation. This pass changed only this file and did not re-run the
@@ -47,6 +65,48 @@ including a worker sent SIGTERM mid-action whose run passes.
 | Loom on the fleet | Eleven actions (a shared `prepare` and ten lanes) on two `loom` slots, every lane's outcome matching Loom's CI. Estimated makespan about 12.5 minutes against 47 for the first run. Proposed to Loom in [Roasbeef/loom#1408](https://github.com/Roasbeef/loom/pull/1408), started by hand, not wired to Loom's CI |
 | Documentation | Brought level with the code in this pass, and a tour, an API reference, a scheduling page, and an operations page added |
 | Dashboard | A Lustre pressure board at `/ui` reads `GET /v1/fleet` with an optional view token, verified against a local controller and two Docker slots, and not yet against the live fleet ([design note](design-notes/dashboard.md)) |
+
+### Running only the tests an edit reaches
+
+A manifest may declare `suites` (`go` or `gleam`, a root, and the fields the
+units share). Preparation expands each suite a target reaches into one action
+per Go package with a `_test.go` file or per Gleam test module with a
+`pub fn …_test`, whose `inputs` are exactly the files its imports reach. The
+action cache then does the selection: a unit with unchanged files keeps its
+key and reuses its proof, with no base revision to choose, so a merge-queue
+candidate is handled like a PR head. The planners are pure Gleam in
+`gantry_core` and read import syntax from the tree, so the controller runs
+no repository code. A planner that cannot attribute a file widens its suite
+to one action, `<suite>._all`. `gantry affected TARGET BASE [HEAD]` explains,
+from a checkout, what would run and why. A build may ask for
+`"cache": "cold"` to run every unit, for a scheduled full gate.
+Input archives are now remembered by the Git ID each input names, so an
+unchanged unit costs a lookup, not a `git archive`.
+
+Measured on Loom, with a manifest of 36 suites (34 Gleam packages and 2 Go
+modules) added to each of its last 40 first-parent commits (`eef6f778` to
+`a8826245`): 1,163 to 1,188 units per commit, and `gantry affected` between
+consecutive commits ran in 5.9 to 8.0 s each. Across the 40 commits 16,227 of
+46,954 unit runs would happen (34.6%); the median commit reruns 47% of its
+units, 9 commits rerun none, and 6 rerun under 25%. Most large counts come
+from edits to widely imported client modules and to `web_view/priv`, which
+every unit that reaches `web_view` stages. The first version took over six
+minutes per comparison; the causes and fixes are in commit `1ea9d89`. A
+review of the branch then found two ways a suite could select nothing
+without saying so (a repository's `export-ignore` hiding its tests from the
+planner, and Gleam modules holding only EUnit generators) and two smaller
+bugs; `7b88782` fixes all four, each with a test that fails without it.
+
+Run live with the real toolchains: one controller and one Docker worker
+from the installed release, an image with OTP 29, Gleam 1.19 and Go 1.24, and
+a repository holding a copy of Gantry's own `packages/core` (16 Gleam test
+units) and a three-package Go module. The first run passed all 19 units in
+53 s. After an edit to one Go package that another imports and to
+`gantry_core/chunks.gleam`, the second run ran 4 units (`go.a`, `go.b`,
+`core.chunks_test`, `core.queue_churn_dst_test`) and reused 15, in 27 s,
+exactly the set `gantry affected` named beforehand. `go test` needed
+`GOTMPDIR` in the workspace, since the worker mounts `/tmp` without execute
+permission ([integrating](integrating.md#run-only-the-tests-an-edit-reaches)).
 
 ### What this series changed
 
@@ -122,7 +182,11 @@ operations. Each row says whose it is and what done looks like.
 | 10 | **Landing on a protected branch is not piloted.** Needed only if Loom also uses Gantry's merge queue rather than GitHub's merge button | Gantry | The pilot in [integrating](integrating.md#check-a-live-deployment) on a disposable protected repository |
 
 Items 1 to 4 are the switch; 5 to 7 make it survive a week of real PRs; 8
-to 10 can follow. The fleet throwaway refs (`climb`, `calib`, `probe-stale`
+to 10 can follow. Once the lanes run as CI, suites are the next lever: move a lane's test
+command into a suite, set `keep_proofs` to 5,000, and schedule a nightly
+cold run. On Loom's last 40 commits that would have run about a third of the
+unit runs ([measurement](#running-only-the-tests-an-edit-reaches)). The
+lane images need Gleam's warm build per package, as today. The fleet throwaway refs (`climb`, `calib`, `probe-stale`
 in `~/gantry-fleet/loom.git`) can go once item 2 lands.
 
 ### Ordered slices
@@ -398,6 +462,12 @@ the network, and none points at staging or the `.git` metadata.
 Each of these is settled. Re-open one only with new evidence, and record the
 reopening where the ruling lives.
 
+**Test selection is the action cache.** A suite expands into one action per
+test unit with exact inputs, planned on the controller from the tree by
+pure Gleam, and the cache key decides what runs. No diff against a base, no
+planner action in the sandbox, and no checked-in generated manifest
+([ADR 004](adr/004-suites-select-tests-through-the-cache.md)).
+
 **Khepri owns queue decisions.** The queue is an indexed Khepri layout, one
 key per run, and a decision commits as one transaction that compares what it
 read. The layout met its exit on one voter, so a custom Ra state machine stays
@@ -434,6 +504,21 @@ is gone, and `packages/server/dev/gantry/bench.gleam` is the benchmark.
 ## Deliberately open
 
 None of these is unfinished work somebody forgot.
+
+- **Proofs are dropped oldest first, even while reused.** A suite records a
+  proof per unit, and `queue.retain` keeps the newest `keep_proofs` (at most
+  5,000) by creation, so a stable unit's proof ages out and the unit runs
+  once more. Size `keep_proofs` at several times the largest target's units
+  for now. Retaining by last use changes the claim transition and its
+  simulation, so it is its own slice.
+- **A Gleam unit stages each touched package's foreign files and `priv`
+  whole.** Over-inclusion is safe but costs reuse: on Loom a CSS edit under
+  `web_view` reruns every unit that reaches it. A per-suite option to stage
+  only compiled foreign files would trade that for a loud failure when a
+  test reads an asset at run time.
+- **Planners for other build systems.** A planner action in the sandbox
+  (Bazel query, `go list` with build tags) needs an expand transition in the
+  queue and is not built. `go.work` is ignored.
 
 - **Three voters on one four-vCPU host hold 75 actions per second, not 100.**
   A measured limit, not a design target
@@ -486,6 +571,10 @@ The unit gate does not need Docker. The live gate does, and it uses `jq`,
 tooling. `GANTRY_RELEASE_BIN` names the directory of the installed launchers,
 and without it the ninth check, the packaged skill and onboarding, does not run
 and `make e2e` still exits 0 with eight.
+
+**`make check` also checks the dashboard bundle.** `packages/server/priv/ui/dashboard.mjs`
+embeds compiled core modules, so a change under `packages/core/src` needs
+`make dashboard` before `make check` passes.
 
 **The Loom lint is part of `make check`.** Several commits in this series
 exist only to satisfy its case-stanza and flow-spine rules, so run
