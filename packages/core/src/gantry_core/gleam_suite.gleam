@@ -1,0 +1,486 @@
+//// Plan a Gleam package's tests as one unit per test module.
+////
+//// A unit is a module under the package's `test` directory that defines a
+//// `pub fn …_test` function. Its inputs are the package manifests, the
+//// module, the test entry module (`test/<name>_test.gleam`, which `gleam
+//// test` calls), and every module they reach by import across the package
+//// and its path dependencies. gleeunit runs every test module it finds in
+//// the staged `test` directory, so staging only a unit's closure is what
+//// selects the unit, and no runner argument is needed.
+////
+//// ## Flow
+////
+//// `plan` reads the suite's manifest with `package`, follows path
+//// dependencies with `packages`, indexes every module and its `imports`
+//// with `modules`, and builds one unit per test module with `units`, which
+//// follows imports with `reach`.
+////
+//// ## Rules
+////
+//// Gleam compiles a package's foreign files without an import naming them,
+//// so each package the closure touches stages all of its non-Gleam source
+//// files and its `priv` directory (`support`). A path dependency the
+//// closure never reaches is staged whole (`untouched`), since the build
+//// still compiles it.
+////
+//// Every rule errs toward staging more. An import left out fails the build
+//// loudly, and the planner widens the suite when it cannot name a file.
+////
+//// | Observation | Decision |
+//// | --- | --- |
+//// | No `gleam.toml` at the suite root, or no `name` | refuse the manifest |
+//// | A path dependency outside the repository or without `gleam.toml` | widen |
+//// | Two packages define the same module | widen |
+//// | A path that cannot be staged | widen, naming the path |
+
+import gantry_core/graph
+import gantry_core/tree.{type Tree, Unit}
+import gleam/bool
+import gleam/dict.{type Dict}
+import gleam/list
+import gleam/result
+import gleam/set.{type Set}
+import gleam/string
+
+/// Whether the planner needs a file's contents.
+///
+/// ## Examples
+///
+/// ```gleam
+/// assert gleam_suite.wants("src/app.gleam")
+/// assert !gleam_suite.wants("src/app_ffi.erl")
+/// ```
+pub fn wants(path: String) -> Bool {
+  string.ends_with(path, ".gleam") || tree.base(path) == "gleam.toml"
+}
+
+/// A package directory, the subdirectories that hold its modules, and the
+/// path dependencies its manifest names. Each dependency is resolved to a
+/// repository directory, or kept as written when it leaves the repository.
+type Package {
+  Package(
+    dir: String,
+    name: String,
+    sources: List(String),
+    deps: List(Result(String, String)),
+  )
+}
+
+/// A module, the package directory it belongs to, its file, and the modules
+/// it imports.
+type Module {
+  Module(package: String, path: String, imports: List(String))
+}
+
+/// Which dependency tables of a manifest apply.
+type Scope {
+  /// The suite's own package: runtime and development dependencies, and
+  /// modules under `src`, `test`, and `dev`.
+  Development
+
+  /// A dependency: only its runtime dependencies and its `src` modules.
+  Production
+}
+
+/// How a manifest section relates to dependencies.
+type Section {
+  /// `[dependencies]`: each key is a dependency with an inline table.
+  Table
+
+  /// `[dependencies.x]`: the keys describe one dependency.
+  Entry
+
+  /// Any other section.
+  Other
+}
+
+/// The packages read so far, and the dependency lists still to read.
+type Walk =
+  #(Dict(String, Package), List(List(Result(String, String))))
+
+/// Plan the units of the Gleam package rooted at `root`.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // gleam_suite.plan(tree, "packages/core")
+/// ```
+pub fn plan(tree: Tree, root: String) -> Result(tree.Plan, String) {
+  use text <- result.try(
+    tree.read(tree, tree.join(root, "gleam.toml"))
+    |> result.map_error(fn(_) { "gleam suite root has no gleam.toml: " <> root }),
+  )
+  use top <- result.try(
+    package(root, text, Development)
+    |> result.replace_error("gleam.toml has no name"),
+  )
+  let planned = {
+    use all <- result.try(packages(
+      tree,
+      [top.deps],
+      dict.from_list([#(root, top)]),
+    ))
+    use table <- result.try(modules(tree, dict.values(all)))
+    units(tree, top, all, table)
+  }
+
+  // A package the planner cannot read in full runs as one action.
+  case planned {
+    Ok(units) -> Ok(tree.Units(units))
+    Error(reason) -> Ok(tree.Widened(reason))
+  }
+}
+
+/// Assemble one unit per test module that defines a test.
+fn units(
+  tree: Tree,
+  top: Package,
+  all: Dict(String, Package),
+  table: Dict(String, Module),
+) -> Result(List(tree.Unit), String) {
+  let tests = tree.join(top.dir, "test/")
+  let tested =
+    dict.to_list(table)
+    |> list.filter(fn(pair) {
+      let #(_, module) = pair
+      string.starts_with(module.path, tests) && defines_test(tree, module.path)
+    })
+    |> list.map(fn(pair) { pair.0 })
+    |> list.sort(string.compare)
+
+  // Every unit stages every manifest, since `gleam` resolves them all.
+  let manifests =
+    dict.keys(all)
+    |> list.map(tree.join(_, "gleam.toml"))
+    |> list.append(
+      [tree.join(top.dir, "manifest.toml")] |> list.filter(tree.exists(tree, _)),
+    )
+  let entry = top.name <> "_test"
+  list.try_map(tested, fn(name) {
+    let start = [name, ..list.filter([entry], dict.has_key(table, _))]
+    let files =
+      reach(table, start, set.new())
+      |> set.to_list
+      |> list.filter_map(dict.get(table, _))
+    let touched = set.from_list(list.map(files, fn(m) { m.package }))
+    let foreign =
+      dict.values(all)
+      |> list.flat_map(fn(package) {
+        case set.contains(touched, package.dir) {
+          True -> support(tree, package)
+          False -> untouched(tree, package)
+        }
+      })
+    let inputs =
+      list.flatten([list.map(files, fn(m) { m.path }), manifests, foreign])
+
+    // A name Gantry cannot stage would silently drop a file, so it widens.
+    case list.find(inputs, fn(path) { !graph.valid_path(path) }) {
+      Ok(path) -> Error("cannot stage Gleam path " <> path)
+      Error(Nil) ->
+        Ok(Unit(string.replace(name, "/", "."), tree.minimal(inputs)))
+    }
+  })
+}
+
+/// The non-Gleam files a touched package compiles or reads: foreign source
+/// beside its modules, and its `priv` directory.
+fn support(tree: Tree, package: Package) -> List(String) {
+  let foreign =
+    list.flat_map(package.sources, fn(sub) {
+      tree.files_under(tree, tree.join(package.dir, sub))
+    })
+    |> list.filter(fn(path) { !string.ends_with(path, ".gleam") })
+  let priv = tree.join(package.dir, "priv")
+  list.append(list.filter([priv], tree.is_dir(tree, _)), foreign)
+}
+
+/// A path dependency the closure never reaches still builds, so its source
+/// and `priv` are staged whole.
+fn untouched(tree: Tree, package: Package) -> List(String) {
+  ["src", "priv"]
+  |> list.map(tree.join(package.dir, _))
+  |> list.filter(tree.is_dir(tree, _))
+}
+
+/// Follow imports from a set of modules. An import of a module that is not
+/// in the table (a Hex dependency, or a typo that fails the build) adds
+/// nothing.
+fn reach(
+  table: Dict(String, Module),
+  frontier: List(String),
+  seen: Set(String),
+) -> Set(String) {
+  case frontier {
+    [] -> seen
+    [name, ..rest] ->
+      case set.contains(seen, name), dict.get(table, name) {
+        True, _ -> reach(table, rest, seen)
+        False, Ok(module) ->
+          reach(
+            table,
+            list.append(module.imports, rest),
+            set.insert(seen, name),
+          )
+        False, Error(Nil) -> reach(table, rest, seen)
+      }
+  }
+}
+
+/// Whether a module defines a public function whose name ends in `_test`,
+/// the functions gleeunit runs.
+fn defines_test(tree: Tree, path: String) -> Bool {
+  let lines = string.split(result.unwrap(tree.read(tree, path), ""), "\n")
+  list.any(lines, fn(line) {
+    let line = string.trim_start(line)
+    let head = string.split_once(line, "(") |> result.map(fn(pair) { pair.0 })
+    string.starts_with(line, "pub fn ")
+    && string.ends_with(string.trim(result.unwrap(head, "")), "_test")
+  })
+}
+
+/// Index every module of every package by name, each package reading its
+/// own source directories.
+fn modules(
+  tree: Tree,
+  all: List(Package),
+) -> Result(Dict(String, Module), String) {
+  use acc, package <- list.try_fold(all, dict.new())
+  use acc, sub <- list.try_fold(package.sources, acc)
+  let base = tree.join(package.dir, sub)
+  tree.files_under(tree, base)
+  |> list.filter(string.ends_with(_, ".gleam"))
+  |> list.try_fold(acc, fn(acc, path) {
+    let name =
+      path
+      |> string.drop_start(string.length(base) + 1)
+      |> string.drop_end(6)
+    let found = imports(result.unwrap(tree.read(tree, path), ""))
+
+    // Gleam refuses a module name defined twice, so the plan cannot pick one.
+    case dict.has_key(acc, name) {
+      True -> Error("two packages define the Gleam module " <> name)
+      False -> Ok(dict.insert(acc, name, Module(package.dir, path, found)))
+    }
+  })
+}
+
+/// Read path dependencies breadth first. Only the suite's own package
+/// contributes development dependencies, as in Gleam.
+fn packages(
+  tree: Tree,
+  frontier: List(List(Result(String, String))),
+  found: Dict(String, Package),
+) -> Result(Dict(String, Package), String) {
+  // Each round reads one level of path dependencies.
+  case frontier {
+    [] -> Ok(found)
+    [dirs, ..rest] -> {
+      use #(found, next) <- result.try(
+        list.try_fold(dirs, #(found, []), fn(acc, resolved) {
+          use dir <- result.try(
+            result.map_error(resolved, fn(path) {
+              "path dependency outside the repository: " <> path
+            }),
+          )
+          dependency(tree, acc, dir)
+        }),
+      )
+      packages(tree, list.append(rest, next), found)
+    }
+  }
+}
+
+/// Read one path dependency's manifest unless it was read already.
+fn dependency(tree: Tree, acc: Walk, dir: String) -> Result(Walk, String) {
+  let #(found, next) = acc
+  use <- bool.guard(dict.has_key(found, dir), Ok(acc))
+  use text <- result.try(
+    tree.read(tree, tree.join(dir, "gleam.toml"))
+    |> result.map_error(fn(_) { "path dependency has no gleam.toml: " <> dir }),
+  )
+  use dep <- result.map(
+    package(dir, text, Production)
+    |> result.map_error(fn(_) { "path dependency has no name: " <> dir }),
+  )
+  #(dict.insert(found, dir, dep), [dep.deps, ..next])
+}
+
+/// Read a package's name and the directories of its path dependencies from
+/// its `gleam.toml`. Only the subset of TOML that Gleam manifests use for
+/// these keys is read: a `name = "…"` line, inline `{ path = "…" }` tables,
+/// and `[dependencies.x]` tables with a `path` key.
+fn package(dir: String, text: String, scope: Scope) -> Result(Package, Nil) {
+  let #(_, name, paths) =
+    string.split(text, "\n")
+    |> list.fold(#("", "", []), fn(acc, raw) { manifest_line(acc, raw, scope) })
+
+  // Only the suite's own package has test and dev modules.
+  let sources = case scope {
+    Development -> ["src", "test", "dev"]
+    Production -> ["src"]
+  }
+
+  let deps =
+    list.map(list.reverse(paths), fn(path) {
+      tree.resolve(dir, path) |> result.replace_error(path)
+    })
+
+  // A manifest without a name is not a Gleam package.
+  case name {
+    "" -> Error(Nil)
+    _ -> Ok(Package(dir, name, sources, deps))
+  }
+}
+
+/// Fold one manifest line into the current section, the package name, and
+/// the dependency paths seen so far.
+fn manifest_line(
+  acc: #(String, String, List(String)),
+  raw: String,
+  scope: Scope,
+) -> #(String, String, List(String)) {
+  let #(section, name, paths) = acc
+  let line = string.trim(raw)
+  let pair = key_value(line)
+
+  // A header opens a section, and a key matters only in a known section.
+  case string.starts_with(line, "["), section, pair {
+    True, _, _ -> #(header(line), name, paths)
+    False, "", Ok(#("name", value)) -> #(section, unquote(value), paths)
+    False, _, Ok(#(key, value)) -> {
+      // A table key names a dependency inline, and an entry has a path key.
+      let found = case dependency_table(section, scope), key {
+        Table, _ -> inline_path(value)
+        Entry, "path" -> Ok(unquote(value))
+        Entry, _ | Other, _ -> Error(Nil)
+      }
+
+      // Only a path dependency is a repository directory.
+      let paths = case found {
+        Ok(path) -> [path, ..paths]
+        Error(Nil) -> paths
+      }
+
+      #(section, name, paths)
+    }
+    False, _, Error(Nil) -> acc
+  }
+}
+
+/// Classify a section name against the dependency tables that apply.
+fn dependency_table(section: String, scope: Scope) -> Section {
+  // Development reads both dependency tables.
+  let names = case scope {
+    Development -> ["dependencies", "dev-dependencies", "dev_dependencies"]
+    Production -> ["dependencies"]
+  }
+
+  let entry = list.any(names, fn(n) { string.starts_with(section, n <> ".") })
+
+  // A table names dependencies by key, and an entry describes one.
+  case list.contains(names, section), entry {
+    True, _ -> Table
+    False, True -> Entry
+    False, False -> Other
+  }
+}
+
+/// The name inside a `[section]` header line.
+fn header(line: String) -> String {
+  line
+  |> string.drop_start(1)
+  |> string.split_once("]")
+  |> result.map(fn(pair) { string.trim(pair.0) })
+  |> result.unwrap("")
+}
+
+/// Split a `key = value` line, skipping comment lines.
+fn key_value(line: String) -> Result(#(String, String), Nil) {
+  use <- bool.guard(string.starts_with(line, "#"), Error(Nil))
+  use #(key, value) <- result.map(string.split_once(line, "="))
+  #(unquote(string.trim(key)), string.trim(value))
+}
+
+/// The `path` of an inline table such as `{ path = "../core" }`.
+fn inline_path(value: String) -> Result(String, Nil) {
+  use <- bool.guard(!string.starts_with(value, "{"), Error(Nil))
+  value
+  |> string.drop_start(1)
+  |> string.split(",")
+  |> list.find_map(fn(part) {
+    case key_value(string.trim(string.replace(part, "}", ""))) {
+      Ok(#("path", path)) -> Ok(unquote(path))
+      Ok(_) | Error(Nil) -> Error(Nil)
+    }
+  })
+}
+
+/// A TOML string value without its quotes or a trailing comment. A `#`
+/// inside the quotes is kept.
+fn unquote(text: String) -> String {
+  let text = string.trim(text)
+  let quoted = string.starts_with(text, "\"")
+  let inside = string.split_once(string.drop_start(text, 1), "\"")
+
+  // A quoted value ends at its closing quote, and a bare one at a comment.
+  case quoted, inside, string.split_once(text, "#") {
+    True, Ok(#(body, _)), _ -> body
+    True, Error(Nil), _ -> text
+    False, _, Ok(#(before, _)) -> string.trim(before)
+    False, _, Error(Nil) -> text
+  }
+}
+
+/// The modules a Gleam source file imports. A line that starts with
+/// `import` names one module, before any `.{…}` or `as` clause. A string
+/// that happens to hold such a line only adds an input, never removes one.
+///
+/// ## Examples
+///
+/// ```gleam
+/// assert gleam_suite.imports("import gleam/list\nimport app/x.{y} as z\n")
+///   == ["gleam/list", "app/x"]
+/// ```
+pub fn imports(text: String) -> List(String) {
+  string.split(text, "\n")
+  |> list.filter_map(fn(line) {
+    let line = string.trim_start(line)
+    use <- bool.guard(!string.starts_with(line, "import "), Error(Nil))
+    let name =
+      line
+      |> string.drop_start(7)
+      |> string.trim_start
+      |> take_module("")
+
+    // A bare `import` with no module after it names nothing.
+    case name {
+      "" -> Error(Nil)
+      _ -> Ok(name)
+    }
+  })
+  |> list.unique
+}
+
+/// Take the longest prefix made of module-path characters.
+fn take_module(text: String, acc: String) -> String {
+  case string.pop_grapheme(text) {
+    Ok(#(char, rest)) ->
+      case module_char(char) {
+        True -> take_module(rest, acc <> char)
+        False -> acc
+      }
+    Error(Nil) -> acc
+  }
+}
+
+/// Lowercase letters, digits, `_`, and `/`, the characters of a module path.
+fn module_char(char: String) -> Bool {
+  // An empty grapheme is no character.
+  let n = case string.to_utf_codepoints(char) {
+    [point, ..] -> string.utf_codepoint_to_int(point)
+    [] -> 0
+  }
+
+  { n >= 48 && n <= 57 } || { n >= 97 && n <= 122 } || n == 95 || n == 47
+}
