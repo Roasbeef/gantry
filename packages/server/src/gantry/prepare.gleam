@@ -364,6 +364,10 @@ fn tasks(
     )),
   )
 
+  // A cache is mounted only for a repository the operator allows, and it is
+  // scoped to that repository, so the decision is part of the recipe.
+  let actions = list.map(actions, scope_caches(_, repo))
+
   // Every action of one commit shares its metadata archive, so it is built
   // once and only when some action declared it.
   use metadata <- result.try(
@@ -407,6 +411,19 @@ fn tasks(
       repo.sandbox,
     ))
   })
+}
+
+/// Scope an action's caches to its repository, or drop them when the
+/// operator has not allowed the repository caches.
+fn scope_caches(action: graph.Action, repo: config.Repository) -> graph.Action {
+  // Only an allowed repository keeps its caches.
+  let caches = case repo.caches {
+    config.SlotCaches ->
+      list.map(action.caches, fn(cache) { graph.Cache(cache.name, repo.name) })
+    config.NoCaches -> []
+  }
+
+  graph.Action(..action, caches:)
 }
 
 /// One revision's files, indexed for planning and for selecting the files an

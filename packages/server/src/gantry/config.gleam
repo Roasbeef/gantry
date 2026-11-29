@@ -26,6 +26,21 @@
 //// browser never holds a credential that can admit work. It must be as long
 //// as the role tokens and differ from both.
 ////
+//// ## Caches
+////
+//// `caches = true` on a repository lets its actions mount the persistent
+//// caches their manifest names, such as a Go build cache. A cache is shared
+//// state outside the cache key: every action of the repository on a worker
+//// slot that uses the same image sees what earlier ones wrote. Leave it off
+//// for a repository whose pull requests come from people who should not be
+//// able to influence each other's builds.
+////
+//// ```toml
+//// [[repository]]
+//// name = "owner/project"
+//// caches = true
+//// ```
+////
 //// ## Retention
 ////
 //// Terminal runs and remembered proofs are bounded, and the queue holds at
@@ -77,7 +92,20 @@ pub type Repository {
     pool: String,
     image: String,
     sandbox: sandbox.Profile,
+    caches: Caches,
   )
+}
+
+/// Whether a repository's actions may mount the persistent caches their
+/// manifest names. A cache is shared state outside the cache key, so the
+/// operator grants it per repository, as with a sandbox profile.
+pub type Caches {
+  /// Caches named in the manifest are ignored. The default.
+  NoCaches
+
+  /// Each named cache is mounted from a volume the worker slot keeps for
+  /// this repository, image, and name.
+  SlotCaches
 }
 
 /// One registered worker: its identity and the digest of its token.
@@ -357,15 +385,18 @@ fn config_decoder() {
       sandbox.Strict,
       sandbox.decoder(),
     )
+    use caches <- decode.optional_field("caches", NoCaches, {
+      use allowed <- decode.then(decode.bool)
+
+      // The setting is a switch, and only `true` grants caches.
+      case allowed {
+        True -> decode.success(SlotCaches)
+        False -> decode.success(NoCaches)
+      }
+    })
     decode.success(#(
-      name,
-      branch,
-      target,
-      pool,
-      image,
-      local,
-      github_target,
-      profile,
+      #(name, branch, target, pool, image, local, github_target, profile),
+      caches,
     ))
   }
   let worker = {
@@ -401,17 +432,12 @@ fn config_decoder() {
 /// // validate_repository(project)
 /// ```
 fn validate_repository(
-  row: #(
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    sandbox.Profile,
+  entry: #(
+    #(String, String, String, String, String, String, String, sandbox.Profile),
+    Caches,
   ),
 ) -> Result(#(String, Repository), String) {
+  let #(row, caches) = entry
   let #(name, branch, target, pool, image, local, github_target, profile) = row
   let name = string.lowercase(name)
 
@@ -437,7 +463,7 @@ fn validate_repository(
     True ->
       Ok(#(
         name,
-        Repository(name, provider, branch, target, pool, image, profile),
+        Repository(name, provider, branch, target, pool, image, profile, caches),
       ))
     False -> Error("invalid repository settings or unpinned OCI image")
   }

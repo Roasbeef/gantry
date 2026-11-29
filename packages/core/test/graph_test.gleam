@@ -57,3 +57,25 @@ pub fn valid_path_refuses_exactly_the_unsafe_components_test() {
   assert !graph.valid_path(string.repeat("a", 241))
   assert graph.valid_path(string.repeat("a", 240))
 }
+
+pub fn caches_decode_from_a_manifest_and_round_trip_scoped_test() {
+  let manifest =
+    "{\"actions\": [{\"name\": \"t\", \"argv\": [\"go\"], \"caches\": [\"go\"]}],
+      \"targets\": {\"check\": [\"t\"]}}"
+  let assert Ok([action]) = graph.compile(manifest, "check")
+  assert action.caches == [graph.Cache("go", "")]
+  let scoped = graph.Action(..action, caches: [graph.Cache("go", "o/p")])
+  let text = graph.encode_action(scoped) |> json.to_string
+  let assert Ok(again) = json.parse(text, graph.action_decoder())
+  assert again == scoped
+
+  // An action without caches keeps the encoding, and so the recipe, it had.
+  assert !string.contains(
+    graph.encode_action(graph.Action(..action, caches: [])) |> json.to_string,
+    "caches",
+  )
+  let assert Error(_) =
+    graph.validate_action(
+      graph.Action(..action, caches: [graph.Cache("a/b", "")]),
+    )
+}

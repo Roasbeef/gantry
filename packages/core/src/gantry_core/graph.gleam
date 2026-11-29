@@ -22,6 +22,16 @@ pub type Metadata {
   Shallow
 }
 
+/// A persistent directory an action may share with later actions on the
+/// same worker slot, mounted at `/cache/<name>`: a compiler's or a package
+/// manager's cache. It lives outside the cache key, so what an action writes
+/// there must not change its result. A manifest names it, and preparation
+/// fills in `scope`, the repository whose actions share it, only when the
+/// operator allows that repository caches. An empty scope is never mounted.
+pub type Cache {
+  Cache(name: String, scope: String)
+}
+
 /// An action before source inputs and executor policy have been resolved.
 pub type Action {
   Action(
@@ -33,6 +43,7 @@ pub type Action {
     after: List(String),
     timeout: Int,
     git: Metadata,
+    caches: List(Cache),
   )
 }
 
@@ -52,7 +63,7 @@ pub fn action(
   after after: List(String),
   timeout timeout: Int,
 ) -> Action {
-  Action(name, argv, inputs, outputs, dependencies, after, timeout, NoGit)
+  Action(name, argv, inputs, outputs, dependencies, after, timeout, NoGit, [])
 }
 
 /// The language a suite's planner reads.
@@ -337,12 +348,19 @@ pub fn validate_action(action: Action) -> Result(Nil, String) {
   let valid_outputs = list.all(action.outputs, valid_path)
   let valid_names =
     valid_path(action.name) && !string.contains(action.name, "/")
+  let cache_names = list.map(action.caches, fn(cache) { cache.name })
+  let valid_caches =
+    list.unique(cache_names) == cache_names
+    && list.all(cache_names, fn(name) {
+      valid_path(name) && !string.contains(name, "/")
+    })
 
   // Only complete path components cross into Git and the filesystem.
   case
     valid_inputs
     && valid_outputs
     && valid_names
+    && valid_caches
     && action.argv != []
     && list.all(action.argv, fn(arg) { !string.contains(arg, "\u{0000}") })
     && action.timeout > 0
@@ -430,6 +448,7 @@ pub fn action_decoder() -> decode.Decoder(Action) {
   use after <- decode.optional_field("after", [], decode.list(decode.string))
   use timeout <- decode.optional_field("timeout", 300, decode.int)
   use git <- decode.optional_field("git", NoGit, metadata_decoder())
+  use caches <- decode.optional_field("caches", [], decode.list(cache_decoder()))
   decode.success(Action(
     name,
     argv,
@@ -439,6 +458,7 @@ pub fn action_decoder() -> decode.Decoder(Action) {
     after,
     timeout,
     git,
+    caches,
   ))
 }
 
@@ -498,6 +518,17 @@ pub fn identity(
   json.to_string(json.preprocessed_array(parts))
 }
 
+/// Decode a cache: a bare name in a manifest, or the name and scope that
+/// preparation recorded, on the wire and in the queue.
+fn cache_decoder() -> decode.Decoder(Cache) {
+  let scoped = {
+    use name <- decode.field("name", decode.string)
+    use scope <- decode.field("scope", decode.string)
+    decode.success(Cache(name, scope))
+  }
+  decode.one_of(decode.map(decode.string, Cache(_, "")), [scoped])
+}
+
 /// Decode the spelling of a metadata request. Only the two known words
 /// decode, so a misspelling cannot silently stage nothing.
 fn metadata_decoder() -> decode.Decoder(Metadata) {
@@ -527,6 +558,22 @@ pub fn encode_action(action: Action) -> json.Json {
     Shallow -> [#("git", json.string("shallow"))]
   }
 
+  // An action without caches encodes as it did before the key existed.
+  let caches = case action.caches {
+    [] -> []
+    caches -> [
+      #(
+        "caches",
+        json.array(caches, fn(cache) {
+          json.object([
+            #("name", json.string(cache.name)),
+            #("scope", json.string(cache.scope)),
+          ])
+        }),
+      ),
+    ]
+  }
+
   json.object(list.append(
     [
       #("name", json.string(action.name)),
@@ -537,7 +584,7 @@ pub fn encode_action(action: Action) -> json.Json {
       #("after", json.array(action.after, json.string)),
       #("timeout", json.int(action.timeout)),
     ],
-    git,
+    list.append(git, caches),
   ))
 }
 

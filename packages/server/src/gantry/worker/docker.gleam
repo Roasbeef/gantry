@@ -966,8 +966,9 @@ fn run(
     }
   })
 
+  use cache_flags <- result.try(caches(directory, task))
   use identity <- result.try(control(
-    list.append(["create", ..flags], [
+    list.append(["create", ..list.append(flags, cache_flags)], [
       "--name",
       name,
       ..list.append(workspace_flags, [
@@ -1062,6 +1063,81 @@ fn run(
       }
     }
   }
+}
+
+/// Mount each cache the task names, scoped by preparation to a repository,
+/// from a volume this slot keeps for that repository, image, and name. A
+/// volume is created on first use and handed to the action's user by a
+/// one-off container, and a marker in the slot directory records that, so
+/// later attempts spend no Docker call on it. Deleting a volume needs its
+/// marker deleted too, or the next action finds it owned by root.
+fn caches(staging: String, task: queue.Task) -> Result(List(String), Fault) {
+  // The attempt stages under the slot's directory, which names the slot.
+  let directory = case string.split(staging, "/") |> list.reverse {
+    [_, ..rest] -> string.join(list.reverse(rest), "/")
+    [] -> staging
+  }
+
+  let markers = directory <> "/caches"
+  list.filter(task.action.caches, fn(cache) { cache.scope != "" })
+  |> list.try_map(fn(cache) {
+    let volume =
+      "gantry-cache-"
+      <> string.slice(
+        blobs.digest(<<
+          directory:utf8, 0, cache.scope:utf8, 0, task.image:utf8, 0,
+          cache.name:utf8,
+        >>),
+        0,
+        32,
+      )
+    let marker = markers <> "/" <> volume
+
+    // A cache already prepared on this slot is mounted as it is.
+    use Nil <- result.try(case simplifile.is_file(marker) {
+      Ok(True) -> Ok(Nil)
+      Ok(False) | Error(_) -> prepare_cache(volume, markers, marker)
+    })
+
+    Ok(["--mount", "type=volume,src=" <> volume <> ",dst=/cache/" <> cache.name])
+  })
+  |> result.map(list.flatten)
+}
+
+/// Create a cache volume and give its root to the unprivileged user every
+/// action runs as.
+fn prepare_cache(
+  volume: String,
+  markers: String,
+  marker: String,
+) -> Result(Nil, Fault) {
+  use _ <- result.try(control(
+    ["volume", "create", "--label", "gantry.cache=1", volume],
+    "",
+  ))
+  use _ <- result.try(control(
+    [
+      "run",
+      "--rm",
+      "--pull=never",
+      "--network=none",
+      "--cap-drop=ALL",
+      "--cap-add=CHOWN",
+      "--user=0:0",
+      "--log-driver=none",
+      "--mount",
+      "type=volume,src=" <> volume <> ",dst=/c",
+      "--entrypoint",
+      "/bin/chown",
+      collector,
+      "65534:65534",
+      "/c",
+    ],
+    "",
+  ))
+  simplifile.create_directory_all(markers)
+  |> result.try(fn(_) { simplifile.write("", to: marker) })
+  |> result.replace_error(Unavailable("could not record a prepared cache"))
 }
 
 /// What the parked Docker client owner is told to do: `Launch` the client

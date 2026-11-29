@@ -1,5 +1,7 @@
+import gantry/config
 import gantry/prepare
 import gantry/support
+import gantry_core/graph
 import gantry_core/queue
 import gantry_core/request
 import gleam/dict
@@ -200,4 +202,25 @@ pub fn export_ignore_in_the_repository_cannot_hide_tests_test() {
   // a fresh mirror plans the same units an earlier one would.
   assert list.contains(dict.keys(staged), "gleam.one_test")
   assert list.contains(dict.keys(staged), "go.util")
+}
+
+pub fn caches_are_scoped_only_for_an_allowed_repository_test() {
+  let r = support.remote()
+  let manifest =
+    "{\"actions\": [{\"name\": \"t\", \"argv\": [\"true\"], \"inputs\": [], \"caches\": [\"go\"]}],
+      \"targets\": {\"check\": [\"t\"]}}"
+  let head = commit(r, [#("gantry.json", manifest)])
+  let #(cfg, repo) =
+    support.config_for(r, "owner/project", queue.Retention(200, 1000))
+  let assert Ok(build) =
+    request.build("c-1", "owner/project", head, "check", option.None)
+  let assert Ok([refused]) = prepare.build(cfg, repo, build)
+  assert refused.action.caches == []
+  let allowed = config.Repository(..repo, caches: config.SlotCaches)
+  let assert Ok([granted]) = prepare.build(cfg, allowed, build)
+  assert granted.action.caches == [graph.Cache("go", "owner/project")]
+
+  // The grant is part of the recipe, so a proof made without caches is not
+  // reused by an action that has them.
+  assert granted.recipe != refused.recipe
 }
