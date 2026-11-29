@@ -595,6 +595,14 @@
               "type": "null"
             }
           ]
+        },
+        "cache": {
+          "enum": [
+            "shared",
+            "cold"
+          ],
+          "default": "shared",
+          "description": "cold runs every action under a cache scope of its own, reusing no earlier proof and leaving none for later runs."
         }
       },
       "required": [
@@ -626,6 +634,13 @@
             "inputs": [],
             "outputs": []
           }
+        },
+        {
+          "id": "nightly-123",
+          "repo": "owner/project",
+          "revision": "0123456789abcdef0123456789abcdef01234567",
+          "target": "check",
+          "cache": "cold"
         }
       ]
     },

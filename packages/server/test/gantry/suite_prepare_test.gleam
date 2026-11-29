@@ -166,3 +166,23 @@ pub fn an_unchanged_unit_reuses_its_archive_and_survives_a_lost_one_test() {
   let assert Ok(notes) = simplifile.read_directory(cfg.blobs <> "/inputs")
   assert list.length(notes) >= 6
 }
+
+pub fn a_cold_build_shares_no_recipe_with_a_shared_one_test() {
+  let r = support.remote()
+  let head = commit(r, fixture())
+  let #(cfg, repo) =
+    support.config_for(r, "owner/project", queue.Retention(200, 1000))
+  let assert Ok(shared) =
+    request.build("shared", "owner/project", head, "check", option.None)
+  let assert Ok(cold) =
+    request.build("cold", "owner/project", head, "check", option.None)
+  let assert Ok(warm_tasks) = prepare.build(cfg, repo, shared)
+  let assert Ok(cold_tasks) = prepare.build(cfg, repo, request.cold(cold))
+  let warm = list.map(warm_tasks, fn(t) { t.recipe })
+  let cold_recipes = list.map(cold_tasks, fn(t) { t.recipe })
+
+  // The same actions over the same sources, under keys no other run has.
+  assert list.map(warm_tasks, fn(t) { t.source })
+    == list.map(cold_tasks, fn(t) { t.source })
+  assert list.all(cold_recipes, fn(r) { !list.contains(warm, r) })
+}

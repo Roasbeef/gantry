@@ -36,6 +36,14 @@ pub fn build(
   // this build. Its ad hoc action already passed the request rules.
   use s <- git.session(cfg, repo)
   use sha <- result.try(git.fetch(s, request.revision(pinned)))
+
+  // A cold build's tasks take a scope of their own, so they match no proof
+  // left by another run and leave none another run could match.
+  let scope = case request.cache(pinned) {
+    request.Shared -> "declared"
+    request.Cold -> "cold:" <> request.build_id(pinned)
+  }
+
   tasks(
     cfg,
     repo,
@@ -43,6 +51,7 @@ pub fn build(
     sha,
     sha,
     request.target(pinned),
+    scope,
     request.build_id(pinned),
     request.action(pinned),
   )
@@ -205,7 +214,7 @@ fn stage(
   pinned: List(queue.Member),
 ) -> Result(Prepared, Fault) {
   // A manifest the controller rejects ends the wait. Anything else retries.
-  case tasks(cfg, repo, s, base, commit, repo.target, "", None) {
+  case tasks(cfg, repo, s, base, commit, repo.target, "declared", "", None) {
     Error(fault.Invalid(detail)) -> Ok(Refusal(queue.Refused(detail)))
     Error(other) -> Error(other)
     Ok(plan) -> {
@@ -283,6 +292,7 @@ fn tasks(
   base: String,
   revision: String,
   target: String,
+  declared: String,
   id: String,
   adhoc: Option(graph.Action),
 ) -> Result(List(queue.Task), Fault) {
@@ -290,9 +300,10 @@ fn tasks(
   use entries <- result.try(git.listing(git.mirror_runner(s), revision))
   let snap = snapshot(entries)
 
-  // An ad hoc result has a private cache scope. Declared targets share a
-  // scope. The request rules have already closed an ad hoc action over the
-  // staging rules and rejected its graph edges.
+  // An ad hoc result has a private cache scope. Declared targets share the
+  // `declared` scope unless the build is cold. The request rules have
+  // already closed an ad hoc action over the staging rules and rejected its
+  // graph edges.
   use #(actions, scope) <- result.try(case adhoc {
     Some(action) -> Ok(#([action], "ad-hoc:" <> id))
     None -> {
@@ -333,7 +344,7 @@ fn tasks(
           "suite " <> pair.0 <> " runs as one action: " <> pair.1,
         )
       })
-      #(planned.actions, "declared")
+      #(planned.actions, declared)
     }
   })
 
