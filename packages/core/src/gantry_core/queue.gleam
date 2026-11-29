@@ -27,6 +27,8 @@
 //// `landings` hands each lane's intent to the reconciler and
 //// `record_landing` resolves exactly that intent. `retain` drops the oldest
 //// terminal runs and bounds the proof index, which keeps `cached` working.
+//// A reuse `remember`s its proof again, so the index is ordered by last use
+//// and retention drops the proofs no run has needed for longest.
 ////
 //// ## Step transitions
 ////
@@ -896,10 +898,13 @@ fn allocate(
 ) -> #(State, Option(Assignment)) {
   let task = ready.work.task
 
-  // A cache hit advances the graph. A miss spends this worker's slot.
+  // A cache hit advances the graph and renews the proof, so retention keeps
+  // what is in use. A miss spends this worker's slot.
   case cached(state, run.repo, ready.key) {
     Ok(proof) -> {
-      let state = replace_work(state, run, task.action.name, Reused(proof))
+      let state =
+        replace_work(state, run, task.action.name, Reused(proof))
+        |> remember(run.repo, proof)
       offer(state, state.runs, ask)
     }
     Error(Nil) -> {
