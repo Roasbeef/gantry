@@ -12,6 +12,7 @@
 import gleam/dict.{type Dict}
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/result
 import gleam/set.{type Set}
 import gleam/string
 
@@ -22,6 +23,8 @@ pub opaque type Tree {
     contents: Dict(String, String),
     direct: Dict(String, List(String)),
     children: Dict(String, Set(String)),
+    sizes: Dict(String, Int),
+    lineage: Dict(String, List(String)),
   )
 }
 
@@ -62,11 +65,23 @@ pub fn new(paths: List(String), contents: Dict(String, String)) -> Tree {
         })
       #(direct, link(children, dir))
     })
+  let lineage =
+    set.fold(files, dict.new(), fn(lineage, path) {
+      dict.insert(lineage, path, ancestors(path))
+    })
+  let sizes =
+    dict.fold(lineage, dict.new(), fn(sizes, _, dirs) {
+      list.fold(dirs, sizes, fn(sizes, dir) {
+        dict.upsert(sizes, dir, fn(n) { option.unwrap(n, 0) + 1 })
+      })
+    })
   Tree(
     files,
     contents,
     dict.map_values(direct, fn(_, l) { list.sort(l, string.compare) }),
     children,
+    sizes,
+    lineage,
   )
 }
 
@@ -93,6 +108,64 @@ fn link(
       }
     }
   }
+}
+
+/// Every directory that holds a path, from `"."` down to its parent.
+///
+/// ## Examples
+///
+/// ```gleam
+/// assert tree.ancestors("a/b/c") == [".", "a", "a/b"]
+/// ```
+pub fn ancestors(path: String) -> List(String) {
+  let parts = string.split(path, "/")
+  let dirs = list.take(parts, list.length(parts) - 1)
+  list.fold(dirs, #(["."], ""), fn(acc, part) {
+    let #(found, prefix) = acc
+
+    // The first component has no prefix.
+    let dir = case prefix {
+      "" -> part
+      _ -> prefix <> "/" <> part
+    }
+
+    #([dir, ..found], dir)
+  })
+  |> fn(acc) { list.reverse(acc.0) }
+}
+
+/// The shortest list of paths that stages exactly the files `paths`
+/// stage: a directory whose every file is selected stands for them, and
+/// `minimal` then drops what it contains. The staged files, and so the
+/// archive, are the same, and a unit's recipe names a few directories
+/// instead of thousands of files.
+///
+/// ## Examples
+///
+/// ```gleam
+/// let t = tree.new(["a/x", "a/y", "b/z", "b/w"], dict.new())
+/// assert tree.compact(t, ["a/x", "a/y", "b/z"]) == ["a", "b/z"]
+/// ```
+pub fn compact(tree: Tree, paths: List(String)) -> List(String) {
+  let files = select(tree, paths)
+  let known = tree.lineage
+  let sizes = tree.sizes
+  let lineage = fn(path) {
+    dict.get(known, path) |> result.lazy_unwrap(fn() { ancestors(path) })
+  }
+  let counts =
+    list.fold(files, dict.new(), fn(counts, path) {
+      list.fold(lineage(path), counts, fn(counts, dir) {
+        dict.upsert(counts, dir, fn(n) { option.unwrap(n, 0) + 1 })
+      })
+    })
+  let full = fn(dir) { dict.get(counts, dir) == dict.get(sizes, dir) }
+
+  // Each file is staged by its highest directory that is wholly selected.
+  list.map(files, fn(path) {
+    list.find(lineage(path), full) |> result.unwrap(path)
+  })
+  |> minimal
 }
 
 /// The directory that holds a path, `"."` at the top.
@@ -249,10 +322,65 @@ pub fn is_dir(tree: Tree, dir: String) -> Bool {
 /// assert tree.files_under(t, "a") == ["a/b/y", "a/x"]
 /// ```
 pub fn files_under(tree: Tree, dir: String) -> List(String) {
-  let own = files_in(tree, dir)
-  list.flat_map(dirs_in(tree, dir), fn(child) { files_under(tree, child) })
-  |> list.append(own)
+  collect(tree, [dir], []) |> list.sort(string.compare)
+}
+
+/// Gather the files below a frontier of directories, unsorted.
+fn collect(
+  tree: Tree,
+  frontier: List(String),
+  acc: List(String),
+) -> List(String) {
+  // Each directory adds its own files, then its children.
+  case frontier {
+    [] -> acc
+    [dir, ..rest] -> {
+      let children =
+        dict.get(tree.children, dir)
+        |> option.from_result
+        |> option.map(set.to_list)
+        |> option.unwrap([])
+      collect(
+        tree,
+        list.append(children, rest),
+        list.append(files_in(tree, dir), acc),
+      )
+    }
+  }
+}
+
+/// The files that staging `inputs` stages, sorted: an input that is a file
+/// stages itself, a directory stages everything below it, and `"."` stages
+/// every file. It costs only the files selected.
+///
+/// ## Examples
+///
+/// ```gleam
+/// let t = tree.new(["a/x", "a/b/y", "c"], dict.new())
+/// assert tree.select(t, ["a/b", "c"]) == ["a/b/y", "c"]
+/// ```
+pub fn select(tree: Tree, inputs: List(String)) -> List(String) {
+  list.flat_map(inputs, fn(input) {
+    // A path that is a file names itself. Anything else is a directory or
+    // nothing at all.
+    case exists(tree, input) {
+      True -> [input]
+      False -> collect(tree, [input], [])
+    }
+  })
+  |> list.unique
   |> list.sort(string.compare)
+}
+
+/// The same view with more file contents read.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // tree.with_contents(files, dict.from_list(read))
+/// ```
+pub fn with_contents(tree: Tree, contents: Dict(String, String)) -> Tree {
+  Tree(..tree, contents: dict.merge(tree.contents, contents))
 }
 
 /// Drop every path that another path in the list already contains, and sort
@@ -287,19 +415,4 @@ pub fn minimal(paths: List(String)) -> List(String) {
       })
       |> list.sort(string.compare)
   }
-}
-
-/// Whether staging `inputs` stages a file. `"."` stages every file, and a
-/// directory stages everything below it.
-///
-/// ## Examples
-///
-/// ```gleam
-/// assert tree.covers(["pkg/a"], "pkg/a/a.go")
-/// assert !tree.covers(["pkg/a"], "pkg/ab/b.go")
-/// ```
-pub fn covers(inputs: List(String), path: String) -> Bool {
-  list.any(inputs, fn(input) {
-    input == "." || path == input || string.starts_with(path, input <> "/")
-  })
 }

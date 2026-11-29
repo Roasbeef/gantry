@@ -12,8 +12,11 @@
 ////
 //// `plan` reads the suite's manifest with `package`, follows path
 //// dependencies with `packages`, indexes every module and its `imports`
-//// with `modules`, and builds one unit per test module with `units`, which
-//// follows imports with `reach`.
+//// with `modules`, and builds one unit per test module with `units`,
+//// which follows imports with `reach` and joins sorted lists with `merge`.
+//// `index` reads every source once beforehand: `imports` and
+//// `defines_test` both find their lines with `lines_after`, which reads a
+//// name after `skip_spaces`.
 ////
 //// ## Rules
 ////
@@ -35,9 +38,11 @@
 
 import gantry_core/graph
 import gantry_core/tree.{type Tree, Unit}
+import gleam/bit_array
 import gleam/bool
 import gleam/dict.{type Dict}
 import gleam/list
+import gleam/order
 import gleam/result
 import gleam/set.{type Set}
 import gleam/string
@@ -103,9 +108,13 @@ type Walk =
 /// ## Examples
 ///
 /// ```gleam
-/// // gleam_suite.plan(tree, "packages/core")
+/// // gleam_suite.plan(tree, gleam_suite.index(tree), "packages/core")
 /// ```
-pub fn plan(tree: Tree, root: String) -> Result(tree.Plan, String) {
+pub fn plan(
+  tree: Tree,
+  index: Index,
+  root: String,
+) -> Result(tree.Plan, String) {
   use text <- result.try(
     tree.read(tree, tree.join(root, "gleam.toml"))
     |> result.map_error(fn(_) { "gleam suite root has no gleam.toml: " <> root }),
@@ -120,8 +129,8 @@ pub fn plan(tree: Tree, root: String) -> Result(tree.Plan, String) {
       [top.deps],
       dict.from_list([#(root, top)]),
     ))
-    use table <- result.try(modules(tree, dict.values(all)))
-    units(tree, top, all, table)
+    use table <- result.try(modules(tree, index, dict.values(all)))
+    units(tree, index, top, all, table)
   }
 
   // A package the planner cannot read in full runs as one action.
@@ -134,6 +143,7 @@ pub fn plan(tree: Tree, root: String) -> Result(tree.Plan, String) {
 /// Assemble one unit per test module that defines a test.
 fn units(
   tree: Tree,
+  index: Index,
   top: Package,
   all: Dict(String, Package),
   table: Dict(String, Module),
@@ -143,7 +153,10 @@ fn units(
     dict.to_list(table)
     |> list.filter(fn(pair) {
       let #(_, module) = pair
-      string.starts_with(module.path, tests) && defines_test(tree, module.path)
+      string.starts_with(module.path, tests)
+      && dict.get(index.sources, module.path)
+      |> result.map(fn(source) { source.tests == Tests })
+      |> result.unwrap(False)
     })
     |> list.map(fn(pair) { pair.0 })
     |> list.sort(string.compare)
@@ -156,31 +169,111 @@ fn units(
       [tree.join(top.dir, "manifest.toml")] |> list.filter(tree.exists(tree, _)),
     )
   let entry = top.name <> "_test"
+  let bad = index.unstageable
+
+  // What each package stages besides its modules is the same for every
+  // unit, so it is listed once.
+  let extras =
+    dict.values(all)
+    |> list.map(fn(package) {
+      #(package.dir, #(support(tree, package), untouched(tree, package)))
+    })
+
+  // Every module in path order, so a unit's files come out sorted by
+  // filtering this list rather than sorting each unit's own.
+  let ordered =
+    dict.to_list(table)
+    |> list.sort(fn(a, b) { string.compare({ a.1 }.path, { b.1 }.path) })
   list.try_map(tested, fn(name) {
-    let start = [name, ..list.filter([entry], dict.has_key(table, _))]
-    let files =
-      reach(table, start, set.new())
-      |> set.to_list
-      |> list.filter_map(dict.get(table, _))
-    let touched = set.from_list(list.map(files, fn(m) { m.package }))
+    let seen = reach(table, [name, entry], set.new())
+    let files = list.filter(ordered, fn(pair) { set.contains(seen, pair.0) })
+    let touched =
+      set.from_list(list.map(files, fn(pair) { { pair.1 }.package }))
     let foreign =
-      dict.values(all)
-      |> list.flat_map(fn(package) {
-        case set.contains(touched, package.dir) {
-          True -> support(tree, package)
-          False -> untouched(tree, package)
+      list.flat_map(extras, fn(extra) {
+        let #(dir, #(touched_files, untouched_files)) = extra
+
+        // Only a touched package stages its foreign files.
+        case set.contains(touched, dir) {
+          True -> touched_files
+          False -> untouched_files
         }
       })
     let inputs =
-      list.flatten([list.map(files, fn(m) { m.path }), manifests, foreign])
+      list.map(files, fn(pair) { { pair.1 }.path })
+      |> merge(list.sort(list.append(manifests, foreign), string.compare))
 
     // A name Gantry cannot stage would silently drop a file, so it widens.
-    case list.find(inputs, fn(path) { !graph.valid_path(path) }) {
+    let refused = case set.is_empty(bad) {
+      True -> Error(Nil)
+      False -> list.find(inputs, set.contains(bad, _))
+    }
+
+    // A path Gantry cannot stage widens the suite.
+    case refused {
       Ok(path) -> Error("cannot stage Gleam path " <> path)
-      Error(Nil) ->
-        Ok(Unit(string.replace(name, "/", "."), tree.minimal(inputs)))
+      Error(Nil) -> Ok(Unit(string.replace(name, "/", "."), inputs))
     }
   })
+}
+
+/// Follow imports breadth first from a set of modules. An import of a
+/// module that is not in the table (a Hex dependency, or a typo that fails
+/// the build) adds nothing.
+fn reach(
+  table: Dict(String, Module),
+  frontier: List(String),
+  seen: Set(String),
+) -> Set(String) {
+  case frontier {
+    [] -> seen
+    [name, ..rest] ->
+      case set.contains(seen, name), dict.get(table, name) {
+        True, _ -> reach(table, rest, seen)
+        False, Ok(module) ->
+          reach(
+            table,
+            list.append(module.imports, rest),
+            set.insert(seen, name),
+          )
+        False, Error(Nil) -> reach(table, rest, seen)
+      }
+  }
+}
+
+/// Merge two sorted lists without duplicates.
+fn merge(a: List(String), b: List(String)) -> List(String) {
+  merge_loop(a, b, [])
+}
+
+/// Take the smaller head of two sorted lists until both are empty.
+fn merge_loop(
+  a: List(String),
+  b: List(String),
+  acc: List(String),
+) -> List(String) {
+  case a, b {
+    [], _ -> list.append(list.reverse(acc), b)
+    _, [] -> list.append(list.reverse(acc), a)
+    [x, ..xs], [y, ..ys] ->
+      case string.compare(x, y) {
+        order.Lt -> merge_loop(xs, b, [x, ..acc])
+        order.Gt -> merge_loop(a, ys, [y, ..acc])
+        order.Eq -> merge_loop(xs, ys, [x, ..acc])
+      }
+  }
+}
+
+/// Every path of the tree Gantry cannot stage: each such file and each of
+/// its directories that is itself unstageable. A directory above a
+/// stageable file is stageable, so no other path can fail. Checking each
+/// path once keeps a plan linear in the tree rather than in its units.
+fn unstageable(tree: Tree) -> Set(String) {
+  tree.files_under(tree, ".")
+  |> list.filter(fn(path) { !graph.valid_path(path) })
+  |> list.flat_map(fn(path) { [path, ..tree.ancestors(path)] })
+  |> list.filter(fn(path) { path != "." && !graph.valid_path(path) })
+  |> set.from_list
 }
 
 /// The non-Gleam files a touched package compiles or reads: foreign source
@@ -203,46 +296,63 @@ fn untouched(tree: Tree, package: Package) -> List(String) {
   |> list.filter(tree.is_dir(tree, _))
 }
 
-/// Follow imports from a set of modules. An import of a module that is not
-/// in the table (a Hex dependency, or a typo that fails the build) adds
-/// nothing.
-fn reach(
-  table: Dict(String, Module),
-  frontier: List(String),
-  seen: Set(String),
-) -> Set(String) {
-  case frontier {
-    [] -> seen
-    [name, ..rest] ->
-      case set.contains(seen, name), dict.get(table, name) {
-        True, _ -> reach(table, rest, seen)
-        False, Ok(module) ->
-          reach(
-            table,
-            list.append(module.imports, rest),
-            set.insert(seen, name),
-          )
-        False, Error(Nil) -> reach(table, rest, seen)
-      }
-  }
+/// Every Gleam source file of a revision, read once: the modules it
+/// imports and whether it defines a test. Suites that share path
+/// dependencies share these reads.
+pub opaque type Index {
+  Index(sources: Dict(String, Source), unstageable: Set(String))
+}
+
+/// What one Gleam file declares.
+type Source {
+  Source(imports: List(String), tests: Tests)
+}
+
+/// Whether a module defines a function gleeunit runs.
+type Tests {
+  Tests
+  NoTests
+}
+
+/// Read every Gleam file in the tree once.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // gleam_suite.index(tree)
+/// ```
+pub fn index(tree: Tree) -> Index {
+  tree.files_under(tree, ".")
+  |> list.filter(string.ends_with(_, ".gleam"))
+  |> list.map(fn(path) {
+    let text = result.unwrap(tree.read(tree, path), "")
+
+    // A module that defines a test function is a unit.
+    let tests = case defines_test(text) {
+      True -> Tests
+      False -> NoTests
+    }
+
+    #(path, Source(imports(text), tests))
+  })
+  |> dict.from_list
+  |> Index(unstageable(tree))
 }
 
 /// Whether a module defines a public function whose name ends in `_test`,
-/// the functions gleeunit runs.
-fn defines_test(tree: Tree, path: String) -> Bool {
-  let lines = string.split(result.unwrap(tree.read(tree, path), ""), "\n")
-  list.any(lines, fn(line) {
-    let line = string.trim_start(line)
-    let head = string.split_once(line, "(") |> result.map(fn(pair) { pair.0 })
-    string.starts_with(line, "pub fn ")
-    && string.ends_with(string.trim(result.unwrap(head, "")), "_test")
-  })
+/// the functions gleeunit runs. `gleam format` starts every top-level
+/// definition at the first column, so only a line that begins with `pub fn`
+/// is read.
+fn defines_test(text: String) -> Bool {
+  lines_after("\n" <> text, "\npub fn ", [])
+  |> list.any(string.ends_with(_, "_test"))
 }
 
 /// Index every module of every package by name, each package reading its
 /// own source directories.
 fn modules(
   tree: Tree,
+  index: Index,
   all: List(Package),
 ) -> Result(Dict(String, Module), String) {
   use acc, package <- list.try_fold(all, dict.new())
@@ -251,11 +361,11 @@ fn modules(
   tree.files_under(tree, base)
   |> list.filter(string.ends_with(_, ".gleam"))
   |> list.try_fold(acc, fn(acc, path) {
-    let name =
-      path
-      |> string.drop_start(string.length(base) + 1)
-      |> string.drop_end(6)
-    let found = imports(result.unwrap(tree.read(tree, path), ""))
+    let name = module_name(path, base)
+    let found =
+      dict.get(index.sources, path)
+      |> result.map(fn(source) { source.imports })
+      |> result.unwrap([])
 
     // Gleam refuses a module name defined twice, so the plan cannot pick one.
     case dict.has_key(acc, name) {
@@ -263,6 +373,18 @@ fn modules(
       False -> Ok(dict.insert(acc, name, Module(package.dir, path, found)))
     }
   })
+}
+
+/// The module a file under a source directory defines: its path below the
+/// directory without `.gleam`. Sliced by bytes, since both are ASCII-led
+/// paths and counting graphemes would cost more than the rest of a plan.
+fn module_name(path: String, base: String) -> String {
+  let bytes = <<path:utf8>>
+  let start = string.byte_size(base) + 1
+  let length = bit_array.byte_size(bytes) - start - 6
+  bit_array.slice(bytes, start, length)
+  |> result.try(bit_array.to_string)
+  |> result.unwrap(path)
 }
 
 /// Read path dependencies breadth first. Only the suite's own package
@@ -432,9 +554,11 @@ fn unquote(text: String) -> String {
   }
 }
 
-/// The modules a Gleam source file imports. A line that starts with
-/// `import` names one module, before any `.{…}` or `as` clause. A string
-/// that happens to hold such a line only adds an input, never removes one.
+/// The modules a Gleam source file imports. `gleam format` starts every
+/// import at the first column, so only a line that begins with `import` is
+/// read, and the module is the path before any `.{…}` or `as`. An import
+/// written elsewhere is missed and fails the unit's build loudly, and a
+/// string that happens to hold such a line only adds an input.
 ///
 /// ## Examples
 ///
@@ -443,44 +567,49 @@ fn unquote(text: String) -> String {
 ///   == ["gleam/list", "app/x"]
 /// ```
 pub fn imports(text: String) -> List(String) {
-  string.split(text, "\n")
-  |> list.filter_map(fn(line) {
-    let line = string.trim_start(line)
-    use <- bool.guard(!string.starts_with(line, "import "), Error(Nil))
-    let name =
-      line
-      |> string.drop_start(7)
-      |> string.trim_start
-      |> take_module("")
-
-    // A bare `import` with no module after it names nothing.
-    case name {
-      "" -> Error(Nil)
-      _ -> Ok(name)
-    }
-  })
-  |> list.unique
+  lines_after("\n" <> text, "\nimport ", []) |> list.unique
 }
 
-/// Take the longest prefix made of module-path characters.
-fn take_module(text: String, acc: String) -> String {
-  case string.pop_grapheme(text) {
-    Ok(#(char, rest)) ->
-      case module_char(char) {
-        True -> take_module(rest, acc <> char)
-        False -> acc
+/// The name after `marker` at each place it occurs, in order. Each search
+/// runs from the end of the last match with the runtime's substring search,
+/// so a module is read once however many lines it has.
+fn lines_after(
+  text: String,
+  marker: String,
+  found: List(String),
+) -> List(String) {
+  // The scan ends when no marker remains.
+  case string.split_once(text, marker) {
+    Error(Nil) -> list.reverse(found)
+    Ok(#(_, rest)) -> {
+      let #(name, _) = take_name(skip_spaces(<<rest:utf8>>), <<>>)
+
+      // An empty or unreadable name is not recorded.
+      let found = case bit_array.to_string(name) {
+        Ok("") | Error(Nil) -> found
+        Ok(text) -> [text, ..found]
       }
-    Error(Nil) -> acc
+
+      lines_after(rest, marker, found)
+    }
   }
 }
 
-/// Lowercase letters, digits, `_`, and `/`, the characters of a module path.
-fn module_char(char: String) -> Bool {
-  // An empty grapheme is no character.
-  let n = case string.to_utf_codepoints(char) {
-    [point, ..] -> string.utf_codepoint_to_int(point)
-    [] -> 0
+/// Skip spaces and tabs.
+fn skip_spaces(bytes: BitArray) -> BitArray {
+  case bytes {
+    <<32, rest:bits>> | <<9, rest:bits>> -> skip_spaces(rest)
+    _ -> bytes
   }
+}
 
-  { n >= 48 && n <= 57 } || { n >= 97 && n <= 122 } || n == 95 || n == 47
+/// Take the longest prefix of name bytes: lowercase letters, digits, `_`,
+/// and `/`, which covers module paths and function names.
+fn take_name(bytes: BitArray, acc: BitArray) -> #(BitArray, BitArray) {
+  case bytes {
+    <<c, rest:bits>>
+      if { c >= 48 && c <= 57 } || { c >= 97 && c <= 122 } || c == 95 || c == 47
+    -> take_name(rest, <<acc:bits, c>>)
+    _ -> #(acc, bytes)
+  }
 }

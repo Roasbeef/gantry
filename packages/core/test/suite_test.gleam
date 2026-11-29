@@ -38,6 +38,16 @@ fn go_repo() -> tree.Tree {
   ])
 }
 
+/// Plan a Gleam suite over a tree that indexes its own sources.
+fn gleam_plan(t: tree.Tree, root: String) -> Result(tree.Plan, String) {
+  gleam_suite.plan(t, gleam_suite.index(t), root)
+}
+
+/// The files a unit's inputs stage in a tree.
+fn staged(t: tree.Tree, unit: tree.Unit) -> List(String) {
+  tree.select(t, unit.inputs)
+}
+
 fn units(plan: tree.Plan) -> List(tree.Unit) {
   let assert tree.Units(units) = plan as "planned"
   units
@@ -55,22 +65,25 @@ pub fn go_unit_stages_its_closure_and_nothing_else_test() {
   // The test-only import of testkit is staged, and so is util through both
   // api and testkit. The nested package, the binary, the nested module, and
   // util's own test are not.
-  assert api.inputs
+  assert staged(go_repo(), api)
     == [
       "api/api.go",
       "api/api_test.go",
-      "api/testdata",
+      "api/testdata/golden.json",
       "go.mod",
       "go.sum",
       "testkit/kit.go",
       "util/util.go",
     ]
+
+  // A directory whose every file is staged is named once.
+  assert list.contains(api.inputs, "testkit")
 }
 
 pub fn go_dependency_test_files_do_not_widen_a_unit_test() {
   let assert Ok(plan) = go_suite.plan(go_repo(), ".")
   let assert Ok(util) = list.find(units(plan), fn(u) { u.id == "util" })
-  assert util.inputs
+  assert staged(go_repo(), util)
     == ["go.mod", "go.sum", "util/util.go", "util/util_test.go"]
 }
 
@@ -99,7 +112,7 @@ pub fn go_local_replace_is_staged_and_escape_widens_test() {
     ])
   let assert Ok(plan) = go_suite.plan(inside, ".")
   let assert [a] = units(plan)
-  assert list.contains(a.inputs, "third_party/x")
+  assert list.contains(staged(inside, a), "third_party/x/go.mod")
 
   let outside = files([#("go.mod", "module m\nreplace x => ../x\n")])
   let assert Ok(tree.Widened(_)) = go_suite.plan(outside, ".")
@@ -157,41 +170,43 @@ fn gleam_repo() -> tree.Tree {
 }
 
 pub fn gleam_units_are_test_modules_with_tests_test() {
-  let assert Ok(plan) = gleam_suite.plan(gleam_repo(), "app")
+  let assert Ok(plan) = gleam_plan(gleam_repo(), "app")
   assert list.map(units(plan), fn(u) { u.id })
     == ["app.view_test", "app_main_test"]
 }
 
 pub fn gleam_unit_stages_its_import_closure_test() {
-  let assert Ok(plan) = gleam_suite.plan(gleam_repo(), "app")
+  let assert Ok(plan) = gleam_plan(gleam_repo(), "app")
   let assert Ok(view) =
     list.find(units(plan), fn(u) { u.id == "app.view_test" })
 
   // The view test never reaches core's modules, but core still builds as a
   // path dependency, so its source is staged whole.
-  assert view.inputs
+  assert staged(gleam_repo(), view)
     == [
       "app/gleam.toml",
       "app/manifest.toml",
-      "app/priv",
+      "app/priv/static.txt",
       "app/src/app/view.gleam",
       "app/test/app/view_test.gleam",
       "app/test/app_test.gleam",
       "app/test/helper.gleam",
       "core/gleam.toml",
-      "core/src",
+      "core/src/core/a.gleam",
+      "core/src/core/b.gleam",
+      "core/src/core_ffi.erl",
     ]
 }
 
 pub fn gleam_unit_crosses_path_dependencies_by_module_test() {
-  let assert Ok(plan) = gleam_suite.plan(gleam_repo(), "app")
+  let assert Ok(plan) = gleam_plan(gleam_repo(), "app")
   let assert Ok(main) =
     list.find(units(plan), fn(u) { u.id == "app_main_test" })
-  assert main.inputs
+  assert staged(gleam_repo(), main)
     == [
       "app/gleam.toml",
       "app/manifest.toml",
-      "app/priv",
+      "app/priv/static.txt",
       "app/src/app.gleam",
       "app/test/app_main_test.gleam",
       "app/test/app_test.gleam",
@@ -204,8 +219,12 @@ pub fn gleam_unit_crosses_path_dependencies_by_module_test() {
 
 pub fn gleam_imports_test() {
   let text =
-    "import gleam/list\n  import app/x.{type Y, z} as w\nimport gleam/string as s\nconst s = \"x\"\n"
+    "import gleam/list\nimport app/x.{type Y, z} as w\nimport gleam/string as s\nconst s = \"x\"\n"
   assert gleam_suite.imports(text) == ["gleam/list", "app/x", "gleam/string"]
+
+  // `gleam format` never indents an import. One that is indented is missed,
+  // so its module is not staged and the unit's build fails loudly.
+  assert gleam_suite.imports("  import app/x\n") == []
 }
 
 pub fn gleam_dependency_outside_the_repository_widens_test() {
@@ -217,7 +236,7 @@ pub fn gleam_dependency_outside_the_repository_widens_test() {
       ),
       #("test/a_test.gleam", "pub fn a_test() { Nil }\n"),
     ])
-  let assert Ok(tree.Widened(_)) = gleam_suite.plan(repo, ".")
+  let assert Ok(tree.Widened(_)) = gleam_plan(repo, ".")
 }
 
 const go_manifest =
@@ -240,7 +259,7 @@ fn expansions(
 ) -> dict.Dict(String, List(graph.Action)) {
   let assert Ok(suites) = graph.target_suites(manifest, target)
   list.map(suites, fn(s) {
-    let assert Ok(expansion) = suite.expand(s, repo)
+    let assert Ok(expansion) = suite.expand(s, suite.context([s], repo))
     #(s.name, expansion.actions)
   })
   |> dict.from_list
@@ -302,7 +321,7 @@ pub fn widened_suite_runs_once_over_its_root_test() {
   let repo = files([#("go.mod", "module m\nreplace x => ../x\n")])
   let assert Ok(manifest) = graph.parse(go_manifest)
   let assert Ok([unit]) = graph.target_suites(manifest, "units")
-  let assert Ok(expansion) = suite.expand(unit, repo)
+  let assert Ok(expansion) = suite.expand(unit, suite.context([unit], repo))
   let assert [action] = expansion.actions
   assert action.name == "unit._all"
   assert action.argv == ["go", "test", "./..."]
@@ -319,9 +338,12 @@ pub fn editing_one_package_changes_only_its_dependents_inputs_test() {
       ..dict.to_list(contents(go_repo()))
     ])
   let assert Ok(after) = go_suite.plan(edited, ".")
-  let pair = fn(plan) { list.map(units(plan), fn(u) { #(u.id, u.inputs) }) }
-  let assert [#("api", api_before), #("util", util_before)] = pair(before)
-  let assert [#("api", api_after), #("util", util_after)] = pair(after)
+  let pair = fn(t, plan) {
+    list.map(units(plan), fn(u) { #(u.id, staged(t, u)) })
+  }
+  let assert [#("api", api_before), #("util", util_before)] =
+    pair(go_repo(), before)
+  let assert [#("api", api_after), #("util", util_after)] = pair(edited, after)
 
   // A new file in testkit reaches api through its test import, never util.
   assert api_before != api_after
@@ -337,6 +359,13 @@ fn contents(t: tree.Tree) -> dict.Dict(String, String) {
     }
   })
   |> dict.from_list
+}
+
+pub fn compact_names_a_wholly_staged_directory_once_test() {
+  let t = tree.new(["a/x", "a/y", "b/z", "b/w", "c"], dict.new())
+  assert tree.compact(t, ["a/x", "a/y", "b/z"]) == ["a", "b/z"]
+  assert tree.compact(t, ["a", "b", "c"]) == ["."]
+  assert tree.select(t, tree.compact(t, ["a/x", "b/w"])) == ["a/x", "b/w"]
 }
 
 pub fn minimal_drops_contained_paths_test() {

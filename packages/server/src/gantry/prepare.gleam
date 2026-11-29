@@ -288,6 +288,7 @@ fn tasks(
 ) -> Result(List(queue.Task), Fault) {
   // One listing of the revision serves suite planning and every archive.
   use entries <- result.try(git.listing(git.mirror_runner(s), revision))
+  let snap = snapshot(entries)
 
   // An ad hoc result has a private cache scope. Declared targets share a
   // scope. The request rules have already closed an ad hoc action over the
@@ -319,7 +320,7 @@ fn tasks(
       use planned <- result.map(plan(
         git.mirror_runner(s),
         revision,
-        entries,
+        snap,
         manifest,
         target,
       ))
@@ -368,7 +369,7 @@ fn tasks(
   )
 
   list.try_map(actions, fn(action) {
-    use source <- result.try(source(cfg, s, revision, entries, action.inputs))
+    use source <- result.try(source(cfg, s, revision, snap, action.inputs))
 
     // Only an action that declared metadata receives the archive.
     let git_input = case action.git {
@@ -400,6 +401,67 @@ fn tasks(
   })
 }
 
+/// One revision's files, indexed for planning and for selecting the files an
+/// action's inputs stage.
+pub opaque type Snapshot {
+  Snapshot(entries: dict.Dict(String, git.Entry), files: tree.Tree)
+}
+
+/// Index a revision's listing.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // prepare.snapshot(entries)
+/// ```
+pub fn snapshot(entries: List(git.Entry)) -> Snapshot {
+  let paths =
+    entries
+    |> list.filter(fn(entry) { entry.mode != git.directory })
+    |> list.map(fn(entry) { entry.path })
+  Snapshot(
+    list.map(entries, fn(entry) { #(entry.path, entry) }) |> dict.from_list,
+    tree.new(paths, dict.new()),
+  )
+}
+
+/// The files that staging `inputs` stages, sorted by path.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // prepare.selected(snapshot, ["src"])
+/// ```
+pub fn selected(snap: Snapshot, inputs: List(String)) -> List(git.Entry) {
+  tree.select(snap.files, inputs)
+  |> list.filter_map(dict.get(snap.entries, _))
+}
+
+/// What each input names at this revision: the mode and ID of the file or
+/// directory, or `absent`. Two revisions that agree on every input stage
+/// the same files, since a directory's ID covers everything below it.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // prepare.identity(snapshot, ["go.mod", "pkg"])
+/// // -> [#("go.mod", "100644 …"), #("pkg", "040000 …")]
+/// ```
+pub fn identity(
+  snap: Snapshot,
+  inputs: List(String),
+) -> List(#(String, String)) {
+  list.map(inputs, fn(input) {
+    // A path the revision does not hold is recorded as absent.
+    let named = case dict.get(snap.entries, input) {
+      Ok(entry) -> entry.mode <> " " <> entry.oid
+      Error(Nil) -> "absent"
+    }
+
+    #(input, named)
+  })
+}
+
 /// A declared target's actions once its suites are expanded, and the
 /// suites that could not be split, each with the planner's reason.
 pub type Planned {
@@ -415,12 +477,12 @@ pub type Planned {
 /// ## Examples
 ///
 /// ```gleam
-/// // prepare.plan(git.mirror_runner(s), commit, entries, manifest, "check")
+/// // prepare.plan(git.mirror_runner(s), commit, snapshot, manifest, "check")
 /// ```
 pub fn plan(
   run: git.Runner,
   revision: String,
-  entries: List(git.Entry),
+  snap: Snapshot,
   manifest: String,
   target: String,
 ) -> Result(Planned, Fault) {
@@ -434,7 +496,7 @@ pub fn plan(
   // A target that reaches no suite needs no file contents.
   use expansions <- result.try(case suites {
     [] -> Ok([])
-    _ -> expand(run, revision, entries, suites)
+    _ -> expand(run, revision, snap, suites)
   })
 
   let table = list.map(expansions, fn(e) { #(e.0, { e.1 }.actions) })
@@ -454,18 +516,18 @@ pub fn plan(
 fn expand(
   run: git.Runner,
   revision: String,
-  entries: List(git.Entry),
+  snap: Snapshot,
   suites: List(graph.Suite),
 ) -> Result(List(#(String, suite.Expansion)), Fault) {
-  let paths = list.map(entries, fn(entry) { entry.path })
-  use read <- result.try(git.contents(
-    run,
-    revision,
-    list.filter(paths, suite.wants(suites, _)),
-  ))
-  let view = tree.new(paths, dict.from_list(read))
+  let wanted =
+    dict.keys(snap.entries)
+    |> list.filter(suite.wants(suites, _))
+    |> list.sort(string.compare)
+  use read <- result.try(git.contents(run, revision, wanted))
+  let context =
+    suite.context(suites, tree.with_contents(snap.files, dict.from_list(read)))
   list.try_map(suites, fn(entry) {
-    suite.expand(entry, view)
+    suite.expand(entry, context)
     |> result.map(fn(expansion) { #(entry.name, expansion) })
     |> result.map_error(fault.Invalid)
   })
@@ -473,22 +535,21 @@ fn expand(
 
 /// The stored archive of an action's declared inputs. `git archive` writes
 /// the same bytes for the same paths, modes, and blobs, so the archive is
-/// remembered under a digest of exactly those and the pathspecs that chose
-/// them, and a later revision whose files under the inputs are unchanged
-/// reuses it without running Git. Units of a suite mostly see unchanged
+/// remembered under a digest of each input and the Git ID it names
+/// (`identity`), and a later revision whose inputs name the same IDs reuses
+/// it without running Git. The key costs one lookup per input, however many
+/// files a directory holds. Units of a suite mostly see unchanged
 /// inputs, which is what makes one action per unit cheap to prepare.
 fn source(
   cfg: config.Config,
   s: git.Session,
   revision: String,
-  entries: List(git.Entry),
+  snap: Snapshot,
   inputs: List(String),
 ) -> Result(queue.Input, Fault) {
-  let selected =
-    list.filter(entries, fn(entry) { tree.covers(inputs, entry.path) })
   let key =
-    list.map(selected, fn(e) { e.mode <> " " <> e.oid <> "\t" <> e.path })
-    |> list.prepend(string.join(inputs, "\u{0000}"))
+    identity(snap, inputs)
+    |> list.map(fn(pair) { pair.1 <> "\t" <> pair.0 })
     |> list.prepend("gantry-input-v1")
     |> string.join("\u{0000}")
     |> fn(text) { blobs.digest(<<text:utf8>>) }

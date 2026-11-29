@@ -523,8 +523,10 @@ pub const listing_limit = 67_108_864
 pub type Runner =
   fn(List(String), Int) -> Result(BitArray, Fault)
 
-/// One file a revision tracks: its path, its mode (which `git archive`
-/// carries as the executable bit or a symlink), and its blob ID.
+/// One entry a revision tracks: its path, its mode (which `git archive`
+/// carries as the executable bit or a symlink, and `040000` for a
+/// directory), and its blob or tree ID. Git's ID of a directory is a digest
+/// of everything below it, which is what lets an input be keyed by one ID.
 pub type Entry {
   Entry(path: String, mode: String, oid: String)
 }
@@ -564,18 +566,27 @@ pub fn checkout_runner(directory: String) -> Runner {
   fn(args, limit) { capture(["-C", directory, ..args], [], limit) }
 }
 
-/// Every file a revision tracks. Submodule entries are left out, since
-/// `git archive` stages nothing for them.
+/// Every file and directory a revision tracks, with the root as `"."`.
+/// Submodule entries are left out, since `git archive` stages nothing for
+/// them.
 ///
 /// ## Examples
 ///
 /// ```gleam
 /// // git.listing(run, commit)
-/// // -> Ok([Entry("go.mod", "100644", "4b825dc…")])
+/// // -> Ok([Entry(".", "040000", "…"), Entry("go.mod", "100644", "…")])
 /// ```
 pub fn listing(run: Runner, revision: String) -> Result(List(Entry), Fault) {
+  use root <- result.try(run(
+    ["rev-parse", "--verify", revision <> "^{tree}"],
+    4096,
+  ))
+  use root <- result.try(
+    bit_array.to_string(root)
+    |> result.replace_error(fault.Unavailable("unreadable tree ID")),
+  )
   use bytes <- result.try(run(
-    ["ls-tree", "-r", "-z", "--full-tree", revision <> "^{tree}"],
+    ["ls-tree", "-r", "-t", "-z", "--full-tree", revision <> "^{tree}"],
     listing_limit,
   ))
   use text <- result.try(
@@ -588,14 +599,18 @@ pub fn listing(run: Runner, revision: String) -> Result(List(Entry), Fault) {
   |> list.filter_map(fn(record) {
     use #(meta, path) <- result.try(string.split_once(record, "\t"))
 
-    // Each record is `<mode> <type> <oid>`, and only a blob is a file.
+    // Each record is `<mode> <type> <oid>`. A commit is a submodule.
     case string.split(meta, " ") {
-      [mode, "blob", oid] -> Ok(Entry(path, mode, oid))
+      [mode, "blob", oid] | [mode, "tree", oid] -> Ok(Entry(path, mode, oid))
       _ -> Error(Nil)
     }
   })
+  |> list.prepend(Entry(".", directory, string.trim(root)))
   |> Ok
 }
+
+/// The mode Git gives a directory.
+pub const directory = "040000"
 
 /// Read the text of the named files at a revision with one `git archive`.
 /// A file that is not UTF-8 is left out, which a planner treats as a file

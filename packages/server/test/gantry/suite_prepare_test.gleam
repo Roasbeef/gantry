@@ -91,8 +91,7 @@ pub fn suites_expand_into_unit_actions_test() {
     ]
   let assert Ok(api) = dict.get(staged, "go.api")
   assert api.action.argv == ["go", "test", "./api"]
-  assert api.action.inputs
-    == ["api/api.go", "api/api_test.go", "go.mod", "util/util.go"]
+  assert api.action.inputs == ["api", "go.mod", "util/util.go"]
   assert api.action.after == ["vet"]
   let assert Ok(one) = dict.get(staged, "gleam.one_test")
   assert one.action.inputs

@@ -11,7 +11,8 @@
 ////
 //// The controller decodes the manifest (`graph.parse`), asks which suites
 //// the target reaches (`graph.target_suites`), lists the revision's files,
-//// and reads the files any suite `wants`. `expand` then plans each suite
+//// and reads the files any suite `wants`. `context` reads what the
+//// planners share once, and `expand` then plans each suite
 //// and turns each unit into an action with `unit_action`, or the whole
 //// suite into one action with `widen`. `graph.select` substitutes each
 //// suite's actions wherever the manifest names the suite.
@@ -32,6 +33,7 @@ import gantry_core/gleam_suite
 import gantry_core/go_suite
 import gantry_core/graph.{type Action, type Suite, Action}
 import gantry_core/tree.{type Tree}
+import gleam/dict
 import gleam/list
 import gleam/result
 import gleam/string
@@ -55,6 +57,30 @@ pub fn wants(suites: List(Suite), path: String) -> Bool {
   })
 }
 
+/// The revision's tree and what planners read from it once for every
+/// suite.
+pub opaque type Context {
+  Context(tree: Tree, gleam: gleam_suite.Index)
+}
+
+/// Prepare a tree for planning the given suites. Gleam sources are indexed
+/// once, and only when some suite is a Gleam suite.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // suite.context(suites, tree)
+/// ```
+pub fn context(suites: List(Suite), tree: Tree) -> Context {
+  // Only a Gleam suite needs the sources indexed.
+  let gleam = case list.any(suites, fn(s) { s.language == graph.Gleam }) {
+    True -> gleam_suite.index(tree)
+    False -> gleam_suite.index(tree.new([], dict.new()))
+  }
+
+  Context(tree, gleam)
+}
+
 /// What expanding one suite produced: its actions, and the widening reason
 /// when the planner fell back to one action.
 pub type Expansion {
@@ -66,13 +92,13 @@ pub type Expansion {
 /// ## Examples
 ///
 /// ```gleam
-/// // suite.expand(go_suite_entry, tree)
+/// // suite.expand(go_suite_entry, suite.context(suites, tree))
 /// ```
-pub fn expand(suite: Suite, tree: Tree) -> Result(Expansion, String) {
+pub fn expand(suite: Suite, context: Context) -> Result(Expansion, String) {
   // Each language has its own planner.
   use plan <- result.try(case suite.language {
-    graph.Go -> go_suite.plan(tree, suite.root)
-    graph.Gleam -> gleam_suite.plan(tree, suite.root)
+    graph.Go -> go_suite.plan(context.tree, suite.root)
+    graph.Gleam -> gleam_suite.plan(context.tree, context.gleam, suite.root)
   })
 
   // A widened plan has no units to build.
@@ -85,11 +111,16 @@ pub fn expand(suite: Suite, tree: Tree) -> Result(Expansion, String) {
   case built, plan {
     Ok(actions), _ -> {
       let names = list.map(actions, fn(a) { a.name })
+
+      // The planner guarantees each unit's paths, so only the names it built
+      // are checked here.
       let valid =
         list.unique(names) == names
-        && list.all(actions, fn(a) { graph.validate_action(a) == Ok(Nil) })
+        && list.all(names, fn(name) {
+          graph.valid_path(name) && !string.contains(name, "/")
+        })
 
-      // A plan whose names collide, or whose actions do not validate, widens.
+      // A plan whose names collide or cannot be staged widens.
       case valid {
         True -> Ok(Expansion(actions, Error(Nil)))
         False -> Ok(widen(suite, "unit names collide or cannot be staged"))
@@ -123,7 +154,8 @@ fn widen(suite: Suite, reason: String) -> Expansion {
   Expansion([action], Ok(reason))
 }
 
-/// One unit's action.
+/// One unit's action. A planner returns a unit's inputs already sorted and
+/// minimal, so only a suite's shared inputs need merging in.
 fn unit_action(suite: Suite, unit: tree.Unit) -> Action {
   let template = suite.template
 
@@ -137,6 +169,9 @@ fn unit_action(suite: Suite, unit: tree.Unit) -> Action {
     ..template,
     name: suite.name <> "." <> unit.id,
     argv: list.map(template.argv, string.replace(_, "{unit}", argument)),
-    inputs: tree.minimal(list.append(unit.inputs, template.inputs)),
+    inputs: case template.inputs {
+      [] -> unit.inputs
+      shared -> tree.minimal(list.append(unit.inputs, shared))
+    },
   )
 }

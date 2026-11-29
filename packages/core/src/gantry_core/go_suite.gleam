@@ -134,7 +134,10 @@ fn units(
         list.append(files, acc)
       }),
     )
-    Unit(unit_id(root, package.dir), tree.minimal(list.append(shared, inputs)))
+    Unit(
+      unit_id(root, package.dir),
+      tree.compact(tree, list.append(shared, inputs)),
+    )
   })
 }
 

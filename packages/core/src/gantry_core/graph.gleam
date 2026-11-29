@@ -1,5 +1,7 @@
 //// Compile declared targets into an ordered action closure. An ordering edge
 //// gates dispatch, while an input edge also supplies upstream output bytes.
+//// `valid_path` reads a path's bytes once with `scan_path`, `advance`, and
+//// `closes`, since a plan checks every staged path of every unit.
 
 import gantry_core/sandbox
 import gleam/bool
@@ -97,6 +99,7 @@ pub fn parse(manifest: String) -> Result(Manifest, String) {
   let valid =
     list.all(suites, fn(suite) {
       validate_action(suite.template) == Ok(Nil)
+      && suite.template.outputs == []
       && { suite.root == "." || valid_path(suite.root) }
       && !set.contains(action_names, suite.name)
     })
@@ -105,7 +108,7 @@ pub fn parse(manifest: String) -> Result(Manifest, String) {
   // A suite must stand apart from every action and from every other suite.
   case valid {
     True -> Ok(Manifest(actions, suites, targets))
-    False -> Error("invalid suite name, root, argv, paths, or timeout")
+    False -> Error("invalid suite name, root, argv, paths, outputs, or timeout")
   }
 }
 
@@ -232,7 +235,12 @@ pub fn select(
   // A target made only of suites with no tests selects nothing to run.
   use Nil <- result.try(case roots, named {
     [], True -> Ok(Nil)
-    _, _ -> validate(actions, roots)
+    _, _ -> {
+      // Planned units are checked by the planner that made them, so only
+      // the declared actions are checked path by path here.
+      use _ <- result.try(list.try_map(manifest.actions, validate_action))
+      structure(actions, roots)
+    }
   })
 
   use ordered <- result.try(order(actions, [], set.new()))
@@ -257,22 +265,63 @@ pub fn select(
 /// graph.valid_path("../secret") == False
 /// ```
 pub fn valid_path(path: String) -> Bool {
-  string.byte_size(path) <= 240
-  && list.all(string.split(path, "/"), fn(part) {
-    part != ""
-    && part != "."
-    && part != ".."
-    && part != ".git"
-    && list.all(string.to_utf_codepoints(part), fn(point) {
-      let n = string.utf_codepoint_to_int(point)
-      { n >= 48 && n <= 57 }
-      || { n >= 65 && n <= 90 }
-      || { n >= 97 && n <= 122 }
-      || n == 45
-      || n == 46
-      || n == 95
-    })
-  })
+  string.byte_size(path) <= 240 && scan_path(<<path:utf8>>, Empty)
+}
+
+/// How much of a component a path scan has read, as far as the rules need:
+/// whether it is still empty, `.`, `..`, or a prefix of `.git`.
+type Component {
+  Empty
+  Dot
+  DotDot
+  DotG
+  DotGi
+  DotGit
+  Named
+}
+
+/// Scan a path's bytes once, with no substring search. Every allowed
+/// character is ASCII, so a byte outside the set, including any byte of a
+/// multi-byte character, refuses the path. A `/` or the end closes a
+/// component, which must not be empty, `.`, `..`, or `.git`.
+fn scan_path(rest: BitArray, part: Component) -> Bool {
+  case rest {
+    <<>> -> closes(part)
+    <<47, rest:bits>> -> closes(part) && scan_path(rest, Empty)
+    <<c, rest:bits>> ->
+      case
+        { c >= 48 && c <= 57 }
+        || { c >= 65 && c <= 90 }
+        || { c >= 97 && c <= 122 }
+        || c == 45
+        || c == 46
+        || c == 95
+      {
+        True -> scan_path(rest, advance(part, c))
+        False -> False
+      }
+    _ -> False
+  }
+}
+
+/// Read one allowed byte into the component state.
+fn advance(part: Component, c: Int) -> Component {
+  case part, c {
+    Empty, 46 -> Dot
+    Dot, 46 -> DotDot
+    Dot, 103 -> DotG
+    DotG, 105 -> DotGi
+    DotGi, 116 -> DotGit
+    _, _ -> Named
+  }
+}
+
+/// Whether a finished component may be staged.
+fn closes(part: Component) -> Bool {
+  case part {
+    Empty | Dot | DotDot | DotGit -> False
+    DotG | DotGi | Named -> True
+  }
 }
 
 /// Validate an ad hoc action using the same staging rules as a manifest.
@@ -497,13 +546,15 @@ pub fn encode_action(action: Action) -> json.Json {
 /// ## Examples
 ///
 /// ```gleam
-/// // validate(actions, ["check"])
+/// // structure(actions, ["check"])
 /// ```
-fn validate(actions: List(Action), roots: List(String)) -> Result(Nil, String) {
+fn structure(
+  actions: List(Action),
+  roots: List(String),
+) -> Result(Nil, String) {
   let names = list.map(actions, fn(action) { action.name })
   let known = set.from_list(names)
   let outputs = list.flat_map(actions, fn(action) { action.outputs })
-  use _ <- result.try(list.try_map(actions, validate_action))
 
   let missing =
     list.append(roots, list.flat_map(actions, edges))
