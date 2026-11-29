@@ -1,5 +1,7 @@
 //// The recent past one controller saw, for the dashboard: grants, results,
-//// and ready-work samples, held in memory and lost on restart. OTP's ETS is
+//// and ready-work samples, held in memory and lost on restart. Beside them
+//// it keeps scheduling hints, each action's last duration and outcome,
+//// which `gantry_core/schedule` uses to order a new run's work. OTP's ETS is
 //// the primitive that lets request handlers write it concurrently, so the
 //// bridge is a handful of externals. Every write is idempotent by key and
 //// every call before `start` does nothing.
@@ -106,3 +108,34 @@ pub fn settlements() -> List(#(Int, Bool, Int))
 /// ```
 @external(erlang, "gantry_history_ffi", "samples")
 pub fn samples() -> List(#(Int, List(#(String, Int))))
+
+/// When lease `serial` was granted, while its grant is still recorded.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // ffi_history.granted_at(7)
+/// ```
+@external(erlang, "gantry_history_ffi", "granted_at")
+pub fn granted_at(serial: Int) -> Result(Int, Nil)
+
+/// Record an action's last duration in seconds, or -1 when unknown, and
+/// whether it failed.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // ffi_history.hint("o/p", "go.api", 12, False)
+/// ```
+@external(erlang, "gantry_history_ffi", "hint")
+pub fn hint(repo: String, action: String, seconds: Int, failed: Bool) -> Nil
+
+/// Every hint recorded for a repository's actions.
+///
+/// ## Examples
+///
+/// ```gleam
+/// // ffi_history.hints("o/p")
+/// ```
+@external(erlang, "gantry_history_ffi", "hints")
+pub fn hints(repo: String) -> List(#(String, Int, Bool))

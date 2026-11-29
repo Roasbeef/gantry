@@ -11,10 +11,12 @@
 %% snapshot stay bounded whatever the throughput.
 -module(gantry_history_ffi).
 -export([start/1, granted/7, settled/3, sample/2, prune/2, since/0,
-         grants/0, settlements/0, samples/0]).
+         grants/0, settlements/0, samples/0, granted_at/1, hint/4, hints/1]).
 
 -define(TABLE, gantry_history).
+-define(HINTS, gantry_hints).
 -define(CAP, 3000).
+-define(HINT_CAP, 200000).
 
 start(Now) ->
     case ets:whereis(?TABLE) of
@@ -22,6 +24,9 @@ start(Now) ->
             Parent = self(),
             spawn(fun() ->
                 ets:new(?TABLE, [named_table, public, set,
+                                 {read_concurrency, true},
+                                 {write_concurrency, true}]),
+                ets:new(?HINTS, [named_table, public, set,
                                  {read_concurrency, true},
                                  {write_concurrency, true}]),
                 ets:insert(?TABLE, {started, Now}),
@@ -93,6 +98,34 @@ settlements() ->
 samples() ->
     rows(fun() ->
         [{At, Ready} || {{sample, _}, At, Ready} <- ets:tab2list(?TABLE)]
+    end).
+
+%% When lease `Serial` was granted, while its grant is still recorded.
+granted_at(Serial) ->
+    try ets:lookup(?TABLE, {granted, Serial}) of
+        [{_, At, _}] -> {ok, At};
+        [] -> {error, nil}
+    catch
+        error:badarg -> {error, nil}
+    end.
+
+%% Scheduling hints outlive the dashboard window: the last duration and
+%% outcome of each action of each repository. A full table is cleared rather
+%% than grown, since a hint only orders work and never decides it.
+hint(Repo, Action, Seconds, Failed) ->
+    safe(fun() ->
+        case ets:info(?HINTS, size) >= ?HINT_CAP of
+            true -> ets:delete_all_objects(?HINTS);
+            false -> ok
+        end,
+        ets:insert(?HINTS, {{Repo, Action}, Seconds, Failed})
+    end).
+
+hints(Repo) ->
+    rows(fun() ->
+        [{Action, Seconds, Failed}
+         || {{_, Action}, Seconds, Failed}
+                <- ets:match_object(?HINTS, {{Repo, '_'}, '_', '_'})]
     end).
 
 safe(Work) ->

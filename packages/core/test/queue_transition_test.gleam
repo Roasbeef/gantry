@@ -370,3 +370,15 @@ pub fn retention_keeps_the_proof_used_last_test() {
   let assert [kept] = state.cache
   assert queue.proof_key(kept.proof).recipe == "shared"
 }
+
+pub fn a_retried_admission_may_order_its_tasks_differently_test() {
+  let a = task("s", "a", [])
+  let b = task("s", "b", [])
+  let assert Ok(#(state, _)) =
+    queue.admit(queue.empty(), "one", "repo", "s", "check", queue.Build, [a, b])
+
+  // Scheduling hints can change between the two admissions.
+  let assert Ok(#(again, _)) =
+    queue.admit(state, "one", "repo", "s", "check", queue.Build, [b, a])
+  assert again == state
+}
