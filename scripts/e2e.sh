@@ -307,6 +307,41 @@ failed_log=$(jq -ser 'last | select(.phase == "failed") | .work[0].step | select
 grep -Fx 'fixture-error' "$tmp/adhoc-result.log"
 echo 'Passed agent plan, ad hoc admission replay, failure diagnostics, and submit authorization'
 
+# A suite runs one action per test unit, and each unit stages only the files
+# its imports reach: the argv checks that a unit sees one package directory.
+# An edit to one package reruns that unit alone, the other reuses its proof,
+# and a cold build runs both again.
+units_run() {
+  post "$1/v1/runs" "$GANTRY_TOKEN" "$(jq -nc --arg id "$2" --arg rev "$3" --arg cache "$4" \
+    '{id:$id,repo:"fixture/project",target:"units",revision:$rev,cache:$cache}')"
+}
+g checkout -q --detach "$candidate"
+mkdir -p "$source_dir/mod/a" "$source_dir/mod/b"
+printf 'module example.com/mod\n\ngo 1.22\n' > "$source_dir/mod/go.mod"
+printf 'package a\n\nimport "testing"\n' > "$source_dir/mod/a/a_test.go"
+printf 'package b\n\nimport "testing"\n' > "$source_dir/mod/b/b_test.go"
+g add mod
+g commit -qm 'Add a module with two tested packages'
+units_first=$(g rev-parse HEAD)
+g push -q "$remote" HEAD:refs/heads/units-first
+printf 'package a\n\nimport "testing"\n\nfunc TestEdited(t *testing.T) {}\n' > "$source_dir/mod/a/a_test.go"
+g commit -qam 'Edit package a'
+units_second=$(g rev-parse HEAD)
+g push -q "$remote" HEAD:refs/heads/units-second
+units_run "${endpoints[1]}" units-first "$units_first" shared
+wait_for 'every unit to run once' matches "${endpoints[1]}" units-first '
+  .phase == "passed" and ([.work[] | {(.task.action.name):.step.kind}] | add == {"units.a":"passed","units.b":"passed"})'
+units_run "${endpoints[2]}" units-second "$units_second" shared
+wait_for 'only the edited unit to run' matches "${endpoints[1]}" units-second '
+  .phase == "passed" and ([.work[] | {(.task.action.name):.step.kind}] | add == {"units.a":"passed","units.b":"reused"})'
+units_run "${endpoints[1]}" units-cold "$units_second" cold
+wait_for 'a cold build to run every unit' matches "${endpoints[2]}" units-cold '
+  .phase == "passed" and ([.work[] | {(.task.action.name):.step.kind}] | add == {"units.a":"passed","units.b":"passed"})'
+(cd "$source_dir" && "$cli" affected units "$units_first" "$units_second") > "$tmp/affected.json"
+jq -e '.affected == 1 and ([.verdicts[] | select(.affected) | .name] == ["units.a"])
+  and ([.verdicts[] | select(.name == "units.a") | .paths] == [["mod/a/a_test.go"]])' "$tmp/affected.json" >/dev/null
+echo 'Passed per-unit suite expansion, reuse of an unchanged unit, a cold rebuild, and gantry affected'
+
 # The same action creates a user namespace. A strict repository's container
 # refuses it, and the operator-approved userns profile runs it on its own pool.
 cat > "$tmp/userns.json" <<'JSON'
