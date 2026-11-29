@@ -14,6 +14,17 @@ image = "alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b347
 # need GANTRY_WORKER_USERNS_SECCOMP. See docs/design-notes/sandbox-profiles.md.
 # sandbox = "strict"
 
+# Optional. Act as this repository's CI: poll GitHub, build the heads the
+# trigger selects, and post a gantry/<target> commit status on each.
+# "manual" (the default) builds a pull only on a writer's /gantry check
+# comment, "ready" every head of a pull that is not a draft, and "push"
+# every head. See docs/integrating.md#run-as-the-repositorys-ci.
+# [repository.ci]
+# trigger = "ready"
+# branches = ["main"]
+# poll_seconds = 30
+# url = "https://gantry.example/ui"
+
 # One entry per worker. token_sha256 is the SHA-256 of that worker's own
 # token, as 64 lowercase hex digits:
 #   printf '%s' "$token" | sha256sum | cut -d ' ' -f 1

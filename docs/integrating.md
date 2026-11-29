@@ -291,6 +291,48 @@ generated file quotes any value YAML could read as anything but a string.
 A hand-written `gantry.yaml` is accepted too, without anchors or aliases,
 repeated keys, fractions, or a second document.
 
+## Run as the repository's CI
+
+Add a `ci` table to the repository's entry in `controller.toml`, and the
+controller polls GitHub, builds the heads the trigger selects with the
+repository's `target`, and posts a `gantry/<target>` commit status on each.
+Branch protection can then require `gantry/check`.
+
+```toml
+[[repository]]
+name = "owner/project"
+image = "registry.example/ci@sha256:..."
+
+[repository.ci]
+trigger = "ready"                   # manual (default), ready, or push
+branches = ["main"]                 # every new head is built
+poll_seconds = 30                   # 10 to 600
+url = "https://gantry.example/ui"   # optional link on each status
+```
+
+| Trigger | Builds without being asked |
+| --- | --- |
+| `manual` | Nothing: only a `/gantry check` comment starts a run |
+| `ready` | Every head of a pull request that is not a draft |
+| `push` | Every head of every pull request |
+
+A comment whose first line is `/gantry check`, from someone with write
+access, builds the pull's current head under any trigger, a draft's or a
+fork's included. A fork's head is never built without one, and its status
+stays pending with a note saying so. A head nobody asked for shows no
+status, so a required check keeps it from merging until it is built.
+
+Agents that push often should open drafts and mark them ready when they
+are done, so `ready` builds only finished work. `manual` suits a
+repository where every check is a deliberate request.
+
+The controller's `GH_TOKEN` needs `pull_requests: read`, `issues: read`
+and `statuses: write` beside `contents: read`. A poll uses three requests
+or fewer when nothing changed, one more per watched branch, and one per
+new commenter. Polls are spread across controllers by a lease, so one
+controller polls each repository at a time.
+[ADR 006](adr/006-ci-polls-and-posts-statuses-on-demand.md)
+
 ## Submit an ordered group
 
 Use a pilot repository where the configured controller identity can

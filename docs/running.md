@@ -264,7 +264,10 @@ digest of its own token, and the controller derives a request's worker
 identity from the credential it presents. A worker that sends a different
 `worker` in its request body gets HTTP 403. A configuration with no
 `[[worker]]` entry, such as one that relied on `GANTRY_WORKER_TOKEN`,
-fails to load. `GH_TOKEN` supplies GitHub authentication to controllers only. A local
+fails to load. `GH_TOKEN` supplies GitHub authentication to controllers only.
+A repository with a `ci` table also needs `pull_requests: read`,
+`issues: read` and `statuses: write` on that token
+([integrating](integrating.md#run-as-the-repositorys-ci)). A local
 provider can instead set an absolute `local_remote` path and use bare Git
 pull refs at `refs/pull/<number>/head`.
 
